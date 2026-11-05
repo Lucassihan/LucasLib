@@ -3,8 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-// All of the estimator's state, at file scope so clearEncoderVelocity() can reach it and the
-// functions themselves stay naked.
+// All of the estimator's state, at file scope so the functions themselves stay naked.
 static double smaWindow[3]     = {0, 0, 0};
 static int    smaFilled        = 0;
 static double medianWindow[7]  = {0};
@@ -109,19 +108,3 @@ double encoderVelocity(double position, uint32_t deviceTimestamp, double fullSca
 }
 
 double rawEncoderVelocity() { return rawVelocity; }
-
-void clearEncoderVelocity() {
-  for (int i = 0; i < 3; i++)  smaWindow[i] = 0;
-  for (int i = 0; i < 7; i++)  medianWindow[i] = 0;
-  for (int i = 0; i < 20; i++) extremaWindow[i] = 0;
-
-  smaFilled      = 0;
-  medianFilled   = 0;
-  extremaFilled  = 0;
-  ema            = 0;
-  lastDerivInput = 0;
-  derivative     = 0;
-  rawVelocity    = 0;
-  outputVelocity = 0;
-  seeded         = false;
-}

@@ -25,10 +25,10 @@ RamseteError Ramsete::error(const TrajState& referenceState) {
 double Ramsete::gain(const TrajState& referenceState) {
     // The formula wants rad/s, and the floor keeps the gain awake at the slow
     // ends of the profile, where v_d alone would zero it out.
-    double omega = TO_RAD(referenceState.ω);
-    double speed = std::max(fabs(referenceState.v), fabs(vMinGain));
+    double ω_d = TO_RAD(referenceState.ω);
+    double v_d = std::max(fabs(referenceState.v), fabs(vMinGain));
 
-    return 2.0 * zeta * sqrt(omega * omega + b * speed * speed);
+    return 2.0 * zeta * sqrt(ω_d * ω_d + b * v_d * v_d);
 }
 
 double Ramsete::clockRate(const RamseteError& e, const TrajState& referenceState, double k) {
@@ -61,9 +61,9 @@ double Ramsete::calculateTargetω(const TrajState& referenceState, const Ramsete
 
     // Cross-track error has to be steered away — a tank drive can only erase a
     // sideways offset by moving, which is why that last term is scaled by v_d.
-    double omega = TO_RAD(referenceState.ω) * clockRate
-                 + k * heading
-                 + b * referenceState.v * sinc(heading) * e.crossTrack;
+    double ω = TO_RAD(referenceState.ω) * clockRate
+             + k * heading
+             + b * referenceState.v * sinc(heading) * e.crossTrack;
 
-    return TO_DEG(omega);
+    return TO_DEG(ω);
 }

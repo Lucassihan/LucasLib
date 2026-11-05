@@ -10,8 +10,10 @@
 
   // A commanded target marker (dot) whose halo encodes the movement's spatial
   // exit conditions (matches checkLateralExit in the lib):
-  //   - settleR (ec.settleWithin) -> the SETTLE activation circle: exit once inside
-  //                it, slowing down, and under ec.v.
+  //   - settleR (ec.settleWithin) -> the SETTLE band: exit once inside it, slowing
+  //                down, and under ec.v. The lib tests |lateralError|, which carries
+  //                drivePID.targetOffset, so an offset turns the circle into a ring
+  //                |offset| ± settleR around the target.
   //   - crossD (ec.d) -> the CROSS trip line: an INFINITE line ⊥ the heading, slid
   //                that many inches back toward the robot from the target. Exit the
   //                instant the robot is on the far side of it. -1 = cross is off.
@@ -20,6 +22,7 @@
     x,
     y,
     settleR = 0,
+    offset = 0,
     crossD = -1,
     backward = false,
     smallError = 0,
@@ -32,6 +35,8 @@
     x: number;
     y: number;
     settleR?: number;
+    /** drivePID.targetOffset, in */
+    offset?: number;
     crossD?: number;
     /** the move ran in reverse — the line slides the other way (along travel) */
     backward?: boolean;
@@ -76,6 +81,9 @@
   // so it doesn't change how either line projects onto it.
   const gid = `wp-fade-${uid()}`;
 
+  const bandOuter = $derived(Math.abs(offset) + settleR);
+  const bandInner = $derived(Math.abs(offset) - settleR);
+
   const fallbackR = $derived(settleR <= 0 && !crossOn ? smallError : 0);
   const hitR = $derived(Math.max(settleR, crossD, smallError, 4) + 2);
 </script>
@@ -85,7 +93,14 @@
   <circle cx={p.sx} cy={p.sy} r={hitR} fill="transparent" />
 
   {#if settleR > 0}
-    <circle cx={p.sx} cy={p.sy} r={settleR} class="settle-zone" vector-effect="non-scaling-stroke" />
+    <circle cx={p.sx} cy={p.sy} r={bandOuter} class="settle-zone" vector-effect="non-scaling-stroke" />
+    {#if bandInner > 0}
+      <circle cx={p.sx} cy={p.sy} r={bandInner} class="settle-zone" vector-effect="non-scaling-stroke" />
+    {/if}
+  {/if}
+
+  {#if offset !== 0}
+    <circle cx={p.sx} cy={p.sy} r={Math.abs(offset)} class="offset-ring" vector-effect="non-scaling-stroke" />
   {/if}
 
   {#if crossOn}
@@ -141,11 +156,16 @@
   .dot {
     fill: var(--text-secondary);
   }
-  /* settle activation circle — solid */
   .settle-zone {
     fill: none;
-    stroke: var(--text-dim);
+    stroke: var(--settle);
     stroke-width: 1.1;
+  }
+  .offset-ring {
+    fill: none;
+    stroke: var(--settle);
+    stroke-width: 1.2;
+    stroke-dasharray: 5 3;
   }
   /* the fade — stroke comes from the gradient, so the colour lives in the stops */
   .fade-in {

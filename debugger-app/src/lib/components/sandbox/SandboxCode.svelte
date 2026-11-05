@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     sandbox,
     getRoute,
@@ -16,7 +17,7 @@
     undo,
     redo
   } from '$lib/stores/sandbox.svelte';
-  import { FN_BY_NAME, STRUCT_FIELDS, STRUCT_NAMES } from '$lib/sandbox/spec';
+  import { FN_BY_NAME, STRUCT_FIELDS, STRUCT_NAMES, BRACE_KINDS } from '$lib/sandbox/spec';
   import SandboxEditor from './SandboxEditor.svelte';
 
   const route = $derived(getRoute());
@@ -226,6 +227,19 @@
   // regular params column). Clears on the way out — a caret sitting between
   // statements, in a comment, or on a blank line selects nothing.
   $effect(() => {
+    // A field or panel edit rewrote text before the caret: carry the caret along first, so it
+    // stays on its statement instead of landing in whatever now sits at its old offset.
+    const shift = sandbox.caretShift;
+    if (shift) {
+      sandbox.caretShift = null;
+      const c0 = untrack(() => caret);
+      if (c0 >= shift.at) {
+        const c1 = Math.max(0, c0 + shift.delta);
+        caret = c1;
+        editorRef?.moveCaret(c1);
+        return;
+      }
+    }
     const c = caret;
     const stmts = route.parsed.stmts;
     for (let i = 0; i < stmts.length; i++) {
@@ -253,6 +267,9 @@
     const stmtStart = src.lastIndexOf(';', c - 1) + 1;
     if (/BoomParams\s+\w+\s*=?\s*\{[^}]*$/.test(src.slice(stmtStart, c))) {
       return { fn: 'BoomParams', argIndex: 0, inBraces: true, structKind: 'boomParams' };
+    }
+    if (/PathSettings\s+\w+\s*=?\s*\{[^}]*$/.test(src.slice(stmtStart, c))) {
+      return { fn: 'PathSettings', argIndex: 0, inBraces: true, structKind: 'pathSettings' };
     }
     // walk backward: find the innermost unmatched '(' before the caret,
     // counting top-level commas and whether we're inside a brace initializer
@@ -285,12 +302,11 @@
           if (!name) return null;
           const fn = FN_BY_NAME[name];
           if (!fn) return null;
-          const argIndex = Math.min(commas, fn.params.length - 1);
+          let argIndex = Math.min(commas, fn.params.length - 1);
+          // createTrajectory(path, pathSettings) — the forward overload puts the settings second
+          if (name === 'createTrajectory' && inBraces && argIndex === 1) argIndex = 2;
           const kind = fn.params[argIndex]?.kind;
-          const structKind =
-            inBraces && (kind === 'lateralEc' || kind === 'turnEc' || kind === 'blend' || kind === 'boomParams')
-              ? kind
-              : undefined;
+          const structKind = inBraces && kind && BRACE_KINDS.has(kind) ? kind : undefined;
           return { fn: name, argIndex, inBraces, structKind };
         }
       } else if (ch === ',' && depthPar === 0 && depthBrace === 0) {
@@ -300,7 +316,7 @@
     return null;
   });
 
-  const hintFn = $derived(hint && hint.fn !== 'BoomParams' ? FN_BY_NAME[hint.fn] : null);
+  const hintFn = $derived(hint ? (FN_BY_NAME[hint.fn] ?? null) : null);
   const hintFields = $derived(hint?.structKind ? STRUCT_FIELDS[hint.structKind] : null);
 
   // the sandbox-configured default for an ec field (falls back to the lib default)
@@ -425,7 +441,7 @@
   <div class="hintbox">
     {#if hintFields && hint}
       <div class="sig">
-        <span class="sig-name">{hint.fn === 'BoomParams' ? 'BoomParams' : STRUCT_NAMES[hint.structKind!]}</span>
+        <span class="sig-name">{STRUCT_NAMES[hint.structKind!]}</span>
         <span class="sig-rest">{'{'} designated initializers {'}'}</span>
       </div>
       <div class="fields">

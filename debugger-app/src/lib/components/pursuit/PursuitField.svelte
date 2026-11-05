@@ -24,6 +24,7 @@
     nudgeSelected,
     snapCoord,
     pushHistory,
+    routeMaxVel,
     undo,
     redo,
     type Pt
@@ -43,7 +44,7 @@
   /** Format a planned speed in the chosen readout unit (in/s · ft/s · % of max). */
   function fmtSpeed(v: number): string {
     if (viewOpts.unit === 'ft/s') return (v / 12).toFixed(1) + ' ft/s';
-    if (viewOpts.unit === '%') return Math.round((v / Math.max(1, pursuit.params.maxVel)) * 100) + '%';
+    if (viewOpts.unit === '%') return Math.round((v / Math.max(1, routeMaxVel)) * 100) + '%';
     return v.toFixed(0) + ' in/s';
   }
 
@@ -58,7 +59,7 @@
     const out: { x1: number; y1: number; x2: number; y2: number; color: string }[] = [];
     const dense = plan.dense;
     if (dense.length < 2) return out;
-    const { lo, hi } = speedRange(dense, pursuit.params.maxVel);
+    const { lo, hi } = speedRange(dense, routeMaxVel);
     let prev = scr(dense[0]);
     let prevS = dense[0].s;
     let prevV = dense[0].v;
@@ -533,7 +534,7 @@
   const trackGradient = $derived.by(() => {
     const pts = plan.points;
     if (pts.length < 2 || timed.duration <= 0) return '';
-    const { lo, hi } = speedRange(pts, pursuit.params.maxVel);
+    const { lo, hi } = speedRange(pts, routeMaxVel);
     const stops = pts.map((p) => `${speedColor(p.v, lo, hi)} ${((timeAtS(p.s) / timed.duration) * 100).toFixed(1)}%`);
     return `linear-gradient(to right, ${stops.join(', ')})`;
   });

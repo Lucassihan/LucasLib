@@ -22,9 +22,9 @@
   import PursuitParams from '$lib/components/pursuit/PursuitParams.svelte';
   import PursuitExport from '$lib/components/pursuit/PursuitExport.svelte';
   import VelocityPage from '$lib/components/velocity/VelocityPage.svelte';
-  import { sandbox, getRoute, togglePlaySandbox } from '$lib/stores/sandbox.svelte';
+  import { sandbox, getRoute, togglePlaySandbox, activePathDecl, pathDeleteAnchor, pathNudgeAnchor } from '$lib/stores/sandbox.svelte';
   import { pursuit, deleteAnchor } from '$lib/stores/pursuit.svelte';
-  import { traceState, movementAt, tickAt, togglePlay, stepTicks, jumpMovement } from '$lib/stores/trace.svelte';
+  import { traceState, movementAt, togglePlay, stepTicks, jumpMovement } from '$lib/stores/trace.svelte';
   import { settings } from '$lib/stores/settings.svelte';
   import { PID_TERM, COLORS, isVolDrive, isRamseteMove, isTrajectory } from '$lib/trace/labels';
   import { moveToLaw } from '$lib/trace/ramseteMove';
@@ -78,16 +78,16 @@
   }
 
   // The PARAMS tab shows the spline editor instead of the regular sliders
-  // whenever the caret's statement is a trajectory call or the
-  // std::vector<BezierSegment> it references — same selection SandboxField
-  // reads for its control-point handles, driven by SandboxCode's caret effect.
+  // whenever the caret's statement is a trajectory call, the Trajectory it
+  // bakes, or the std::vector<BezierSegment> behind them — same selection
+  // SandboxField reads for its anchors, driven by SandboxCode's caret effect.
   const sandboxRoute = $derived(getRoute());
   const pathPanelActive = $derived.by(() => {
     const idx = sandbox.selected;
     if (idx === null) return false;
     const s = sandboxRoute.parsed.stmts[idx];
     if (!s) return false;
-    return s.kind === 'pathDecl' || (s.kind === 'call' && s.fn === 'ramsete.trajectory');
+    return s.kind === 'pathDecl' || s.kind === 'trajDecl' || (s.kind === 'call' && s.fn === 'ramsete.trajectory');
   });
 
   let split: { side: 'left' | 'right'; startX: number; startW: number } | null = null;
@@ -129,6 +129,29 @@
       return;
     }
     if (settings.appMode === 'sandbox') {
+      // A selected path anchor takes the generator's keys: ⌫ deletes it, arrows nudge it
+      // (Shift 6″, Alt 0.1″) — ahead of the playhead jumps below.
+      const anchorPath = sandbox.selectedAnchor !== null ? activePathDecl() : null;
+      if (anchorPath && sandbox.selectedAnchor !== null) {
+        const i = sandbox.selectedAnchor;
+        const step = e.shiftKey ? 6 : e.altKey ? 0.1 : 1;
+        const nudge: Record<string, [number, number]> = {
+          ArrowLeft: [-step, 0],
+          ArrowRight: [step, 0],
+          ArrowUp: [0, step],
+          ArrowDown: [0, -step]
+        };
+        if (nudge[e.key]) {
+          e.preventDefault();
+          pathNudgeAnchor(anchorPath.name, i, nudge[e.key][0], nudge[e.key][1]);
+          return;
+        }
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          pathDeleteAnchor(anchorPath.name, i);
+          return;
+        }
+      }
       // sandbox: space plays the simulated route, ↑/↓ jump to start/end
       if (e.key === ' ') {
         e.preventDefault();
@@ -212,7 +235,6 @@
   // collapses to just the motor diagram (no readout / graphs / pipeline).
   const vdActive = $derived(!!active && isVolDrive(active.type));
   const rsActive = $derived(!!active && isRamseteMove(active.type));
-  const curTick = $derived(tickAt(traceState.time));
 
   // normal: single governed-output line per channel
   const driveNormal = $derived([
@@ -447,7 +469,7 @@
             <span class="vd-sub">open loop · direct voltage</span>
           </div>
           <div class="vd-diagram">
-            <MotorDiagram left={curTick ? curTick.leftOut : 0} right={curTick ? curTick.rightOut : 0} />
+            <MotorDiagram left={active?.leftVolts ?? 0} right={active?.rightVolts ?? 0} />
           </div>
         </section>
       {:else}

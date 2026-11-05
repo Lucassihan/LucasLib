@@ -18,49 +18,24 @@ import {
   bezierAt,
   bezierLength,
   trajectoryDuration,
-  DEFAULT_SPEEDS,
   DEFAULT_RAMSETE,
   type BezierSegment,
   type TrajPoint
 } from '$lib/sandbox/ramsete';
+import * as A from '$lib/trajectory/anchors';
+import { dir, dist, norm, round, segControls, pathSegments, dropStrandedSegProps, type Anchor, type Pt } from '$lib/trajectory/anchors';
+
+// The anchor model and every edit below live in $lib/trajectory/anchors, shared with the sandbox's
+// path editor; this store owns only the generator's own state, history and selection.
+export type { Anchor, Pt, MirrorAxis } from '$lib/trajectory/anchors';
+export { segControls, pathSegments, snapCoord } from '$lib/trajectory/anchors';
 
 const STORAGE_KEY = 'lucaslib-debugger.pursuit';
 
-// One spline anchor. Handles are ALWAYS collinear (G1-smooth — followPath can't
-// drive a corner anyway): `ang` is the direction of travel through the anchor
-// (deg, field convention: 0 = +Y, CW+), `out`/`in` are the handle lengths on
-// each side. The first anchor's ang doubles as the start heading.
-export interface Anchor {
-  x: number;
-  y: number;
-  ang: number; // OUTGOING travel direction through the anchor, deg
-  out: number; // outgoing handle length, in (unused on the last anchor)
-  in: number; // incoming handle length, in (unused on the first anchor)
-
-  // --- properties of the SEGMENT LEAVING this anchor (unused on the last one) ---
-  // These are BezierSegment's own fields, held on the anchor that starts the
-  // segment, so they survive the export unchanged. A speed cap applies to that
-  // whole segment: to slow a span INSIDE a curve, split it (insertAnchor keeps
-  // the shape exactly) and cap the piece.
-  segMaxVel?: number; // in/s ceiling for this segment · undefined = profile default
-  segStopEnd?: boolean; // force a full stop at this segment's end
-}
-
-export interface PursuitPlanParams {
-  maxVel: number; // route ceiling, in/s (PathSettings.maxVel)
-  maxAccel: number; // acceleration budget, in/s² (PathSettings.maxAccel)
-  velMargin: number; // fraction of maxVel the ceilings may ask for
-  endSpeed: number; // in/s in the last row — bake a hot exit
-}
-
-// The library's own defaults, so an untouched path exports as the bare
-// ramsete.trajectory(path) call with no PathSettings at all.
-export const DEFAULT_PARAMS: PursuitPlanParams = {
-  maxVel: DEFAULT_RAMSETE.maxVel,
-  maxAccel: DEFAULT_RAMSETE.maxAccel,
-  velMargin: DEFAULT_SPEEDS.velMargin,
-  endSpeed: DEFAULT_SPEEDS.endSpeed
-};
+// The route ceiling every bake and every speed readout is measured against. There are no
+// route-level knobs: a path bakes with the library's own config.cpp values, so the export is
+// always the bare createTrajectory(path) and the preview is what the brain will produce.
+export const routeMaxVel = DEFAULT_RAMSETE.maxVel;
 
 const DEFAULT_ANCHORS: Anchor[] = [
   { x: -48, y: -60, ang: 0, out: 26, in: 26 },
@@ -73,7 +48,7 @@ const DEFAULT_ANCHORS: Anchor[] = [
  * One editor tab — its own path, its own "matches disk" signature, its own
  * undo/redo. The same document model the sandbox uses (sandbox.svelte.ts's
  * TabState), so the two workspaces save, open and close files identically:
- * anchors/params are copied out of/into the live pursuit.anchors/params on
+ * anchors are copied out of/into the live pursuit.anchors on
  * switch (stashActiveTab / hydrateActiveTab), while cleanSig/undo/redo live
  * ONLY on the tab.
  */
@@ -81,7 +56,6 @@ export interface PathTabState {
   id: string; // stable {#each} key
   name: string | null; // the saved file this tab is open as; null = untitled
   anchors: Anchor[];
-  params: PursuitPlanParams;
   cleanSig: string; // this tab's own "matches disk" signature, see tabSignature()
   undo: Snapshot[]; // this tab's own history
   redo: Snapshot[];
@@ -90,7 +64,6 @@ export interface PathTabState {
 interface PersistedTab {
   name: string | null;
   anchors: Anchor[];
-  params: PursuitPlanParams;
   /** persisted VERBATIM, never recomputed from the anchors — recomputing
    *  would launder every tab clean on reload and the unsaved dot would never
    *  survive one (sandbox.svelte.ts's PersistedTab.cleanSig, same reason). */
@@ -102,23 +75,12 @@ interface Persisted {
   activeTab: number;
   /** pre-tabs era — one document per workspace, migrated on load */
   anchors?: Anchor[];
-  params?: PursuitPlanParams;
   name?: string;
   /** pre-bezier era — plain waypoints, migrated on load */
   waypoints?: { x: number; y: number }[];
 }
 
-const D2R = Math.PI / 180;
 const R2D = 180 / Math.PI;
-
-/** Unit vector of a field heading (0 = +Y, CW+). */
-function dir(angDeg: number): { x: number; y: number } {
-  return { x: Math.sin(angDeg * D2R), y: Math.cos(angDeg * D2R) };
-}
-
-const dist = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(b.x - a.x, b.y - a.y);
-const norm = (deg: number) => ((deg % 360) + 360) % 360;
-const round = (v: number) => Math.round(v * 10) / 10;
 
 /** Drop fields left behind by the removed mid-path-turn and handle-lock features. */
 function migrateAnchor(a: Anchor): Anchor {
@@ -186,35 +148,32 @@ function makeId(): string {
 }
 
 /** A tab's "does this match what was last saved/opened" fingerprint — the same
- *  role sandbox.svelte.ts's tabSignature plays, over the only two things a
- *  path file carries. */
-function tabSignature(anchors: Anchor[], params: PursuitPlanParams): string {
-  return JSON.stringify(anchors) + '␟' + JSON.stringify(params);
+ *  role sandbox.svelte.ts's tabSignature plays, over the only thing a path
+ *  file carries. */
+function tabSignature(anchors: Anchor[]): string {
+  return JSON.stringify(anchors);
 }
 
 /** A brand-new untitled tab on the starter path — clean the moment it's
  *  created, empty undo/redo (nothing to undo into yet). */
 function makePathTab(): PathTabState {
   const anchors = DEFAULT_ANCHORS.map((a) => ({ ...a }));
-  const params = { ...DEFAULT_PARAMS };
   return {
     id: makeId(),
     name: null,
     anchors,
-    params,
-    cleanSig: tabSignature(anchors, params),
+    cleanSig: tabSignature(anchors),
     undo: [],
     redo: []
   };
 }
 
-function tabFrom(name: string | null, anchors: Anchor[], params: PursuitPlanParams, cleanSig?: string): PathTabState {
+function tabFrom(name: string | null, anchors: Anchor[], cleanSig?: string): PathTabState {
   return {
     id: makeId(),
     name,
     anchors,
-    params,
-    cleanSig: cleanSig ?? tabSignature(anchors, params),
+    cleanSig: cleanSig ?? tabSignature(anchors),
     undo: [],
     redo: []
   };
@@ -234,7 +193,6 @@ function load(): { tabs: PathTabState[]; activeTab: number } {
               return tabFrom(
                 typeof pt?.name === 'string' ? pt.name : null,
                 anchors,
-                { ...DEFAULT_PARAMS, ...(pt?.params ?? {}) },
                 // A blob written before this field existed has no signature,
                 // and the safe fallback is clean rather than a fabricated dot.
                 typeof pt?.cleanSig === 'string' ? pt.cleanSig : undefined
@@ -252,7 +210,7 @@ function load(): { tabs: PathTabState[]; activeTab: number } {
         const anchors = readAnchors(p.anchors) ?? (Array.isArray(p.waypoints) && p.waypoints.length >= 2 ? anchorsThrough(p.waypoints) : null);
         if (anchors) {
           const name = typeof p.name === 'string' && p.name.trim() && p.name !== 'path' ? p.name : null;
-          return { tabs: [tabFrom(name, anchors, { ...DEFAULT_PARAMS, ...(p.params ?? {}) })], activeTab: 0 };
+          return { tabs: [tabFrom(name, anchors)], activeTab: 0 };
         }
       }
     } catch {
@@ -270,7 +228,6 @@ export const pursuit = $state<{
   /** the ACTIVE tab's path, mirrored out of tabs[activeTab] — everything else
    *  in the app reads and writes these, exactly as it did before tabs. */
   anchors: Anchor[];
-  params: PursuitPlanParams;
   saved: SavedPath[];
   selected: number | null; // selected anchor index, or null
   /** the ACTIVE tab's file name, or null for untitled — kept in sync with
@@ -282,7 +239,6 @@ export const pursuit = $state<{
   tabs: initial.tabs,
   activeTab: initial.activeTab,
   anchors: initial.tabs[initial.activeTab].anchors,
-  params: { ...initial.tabs[initial.activeTab].params },
   saved: [], // populated from the "trajectory paths" folder via refreshSavedPaths()
   selected: null,
   openPath: initial.tabs[initial.activeTab].name,
@@ -300,8 +256,8 @@ $effect.root(() => {
     const data: Persisted = {
       tabs: pursuit.tabs.map((t, i) =>
         i === activeTab
-          ? { name: t.name, anchors: pursuit.anchors.map((a) => ({ ...a })), params: { ...pursuit.params }, cleanSig: t.cleanSig }
-          : { name: t.name, anchors: t.anchors.map((a) => ({ ...a })), params: { ...t.params }, cleanSig: t.cleanSig }
+          ? { name: t.name, anchors: pursuit.anchors.map((a) => ({ ...a })), cleanSig: t.cleanSig }
+          : { name: t.name, anchors: t.anchors.map((a) => ({ ...a })), cleanSig: t.cleanSig }
       ),
       activeTab
     };
@@ -323,14 +279,14 @@ $effect.root(() => {
  *  flows (a freshly created or opened tab is already clean). */
 function markClean() {
   const tab = pursuit.tabs[pursuit.activeTab];
-  if (tab) tab.cleanSig = tabSignature(pursuit.anchors, pursuit.params);
+  if (tab) tab.cleanSig = tabSignature(pursuit.anchors);
   pursuit.dirty = false;
 }
 
 $effect.root(() => {
   $effect(() => {
     const tab = pursuit.tabs[pursuit.activeTab];
-    pursuit.dirty = tab ? tabSignature(pursuit.anchors, pursuit.params) !== tab.cleanSig : false;
+    pursuit.dirty = tab ? tabSignature(pursuit.anchors) !== tab.cleanSig : false;
   });
   $effect(() => {
     pursuit.openPath = pursuit.tabs[pursuit.activeTab]?.name ?? null;
@@ -345,7 +301,7 @@ export function isTabDirty(i: number): boolean {
   const t = pursuit.tabs[i];
   if (!t) return false;
   if (i === pursuit.activeTab) return pursuit.dirty;
-  return tabSignature(t.anchors, t.params) !== t.cleanSig;
+  return tabSignature(t.anchors) !== t.cleanSig;
 }
 
 // --- tab management ------------------------------------------------------------
@@ -356,7 +312,6 @@ function stashActiveTab(): void {
   const t = pursuit.tabs[pursuit.activeTab];
   if (!t) return;
   t.anchors = pursuit.anchors.map((a) => ({ ...a }));
-  t.params = { ...pursuit.params };
 }
 
 /** Mirror tabs[activeTab] into the live buffer everything else reads. */
@@ -364,7 +319,6 @@ function hydrateActiveTab(): void {
   const t = pursuit.tabs[pursuit.activeTab];
   if (!t) return;
   pursuit.anchors = t.anchors.map((a) => ({ ...a }));
-  pursuit.params = { ...t.params };
 }
 
 /** Selection and playback mean nothing carried over from another path. */
@@ -471,7 +425,7 @@ $effect.root(() => {
 });
 
 // --- undo / redo ---------------------------------------------------------------
-// A snapshot is the editable path (anchors + params); the file name is not in it,
+// A snapshot is the editable path (the anchors); the file name is not in it,
 // so undo can't rename the document out from under the tab strip. The stacks live
 // ON the active tab (PathTabState.undo/redo), which is what makes history per-tab
 // — switching away and back leaves each path's history where it was. Discrete
@@ -480,7 +434,6 @@ $effect.root(() => {
 
 interface Snapshot {
   anchors: Anchor[];
-  params: PursuitPlanParams;
 }
 
 let lastKey = '';
@@ -500,11 +453,10 @@ $effect.root(() => {
 });
 
 function snap(): Snapshot {
-  return { anchors: pursuit.anchors.map((a) => ({ ...a })), params: { ...pursuit.params } };
+  return { anchors: pursuit.anchors.map((a) => ({ ...a })) };
 }
 function apply(s: Snapshot) {
   pursuit.anchors = s.anchors.map((a) => ({ ...a }));
-  pursuit.params = { ...s.params };
   if (pursuit.selected !== null && pursuit.selected >= pursuit.anchors.length) pursuit.selected = null;
 }
 
@@ -544,61 +496,11 @@ export function redo() {
   lastKey = '';
 }
 
-/** Set a shaping/follow param, coalescing rapid changes to the same knob. */
-export function setParam<K extends keyof PursuitPlanParams>(k: K, v: PursuitPlanParams[K]) {
-  pushHistory('param:' + k);
-  pursuit.params[k] = v;
-}
-
 // --- speed → color -------------------------------------------------------------
 // Lives in $lib/trace/speedRamp so the Replay's driven path can share the exact
 // ramp the generator draws with. Re-exported here because every call site in
 // this workspace already reaches for it through the store.
 export { speedColor, speedRange } from '$lib/trace/speedRamp';
-
-// --- the spline ---------------------------------------------------------------
-
-export interface Pt {
-  x: number;
-  y: number;
-}
-
-/** The four cubic control points of segment i (anchors i -> i+1). */
-export function segControls(a: Anchor, b: Anchor): [Pt, Pt, Pt, Pt] {
-  const da = dir(a.ang);
-  const db = dir(b.ang);
-  return [
-    { x: a.x, y: a.y },
-    { x: a.x + da.x * a.out, y: a.y + da.y * a.out },
-    { x: b.x - db.x * b.in, y: b.y - db.y * b.in },
-    { x: b.x, y: b.y }
-  ];
-}
-
-/** The whole spline as the library's own type — what gets exported, and what
- *  the bake below runs on. Segment i is authored on anchor i. */
-export function pathSegments(anchors: Anchor[]): BezierSegment[] {
-  const segs: BezierSegment[] = [];
-  for (let i = 0; i < anchors.length - 1; i++) {
-    const [a, b, c, d] = segControls(anchors[i], anchors[i + 1]);
-    const seg: BezierSegment = { a, b, c, d };
-    if (anchors[i].segMaxVel !== undefined) seg.maxVel = anchors[i].segMaxVel;
-    if (anchors[i].segStopEnd) seg.stopEnd = true;
-    segs.push(seg);
-  }
-  return segs;
-}
-
-/** The PathSettings the bake runs with — the knobs, resolved the same way
- *  resolveConfig() does on the brain. */
-function profileConfig(params: PursuitPlanParams) {
-  return {
-    maxVel: params.maxVel,
-    maxAccel: params.maxAccel,
-    velMargin: params.velMargin,
-    endSpeed: params.endSpeed
-  };
-}
 
 // --- the planning pipeline ------------------------------------------------------
 // There isn't one any more, and that is the point. buildPath hands the control
@@ -639,14 +541,14 @@ export interface Plan {
 
 const EMPTY_PLAN: Plan = { points: [], dense: [], total: 0, traj: [], duration: 0 };
 
-export function buildPath(anchors: Anchor[], params: PursuitPlanParams): Plan {
+export function buildPath(anchors: Anchor[]): Plan {
   if (anchors.length < 2) return EMPTY_PLAN;
 
   const segs = pathSegments(anchors);
 
   // THE bake — the same function the sandbox runs and the same math the brain
-  // runs. Everything below is presentation.
-  const traj = createTrajectory(segs, profileConfig(params), DEFAULT_RAMSETE);
+  // runs, on the library's own config.cpp values. Everything below is presentation.
+  const traj = createTrajectory(segs, false, {}, DEFAULT_RAMSETE);
   if (traj.length < 2) return EMPTY_PLAN;
 
   // Rows carry time, not arc, so walk them once for the cumulative distance the
@@ -691,247 +593,95 @@ export function planDuration(plan: Plan): number {
   return plan.duration;
 }
 
-// memoized plan — recomputed only when anchors or bake params change
+// memoized plan — recomputed only when the anchors change
 let cacheKey = '';
 let cacheVal: Plan = EMPTY_PLAN;
 
-/** The baked path for the current spline + params (memoized, reactive). */
+/** The baked path for the current spline (memoized, reactive). */
 export function getPlan(): Plan {
-  const key = JSON.stringify(pursuit.anchors) + '|' + JSON.stringify(pursuit.params);
+  const key = JSON.stringify(pursuit.anchors);
   if (key !== cacheKey) {
-    cacheVal = buildPath(pursuit.anchors, pursuit.params);
+    cacheVal = buildPath(pursuit.anchors);
     cacheKey = key;
   }
   return cacheVal;
 }
 
 // --- spline editing -------------------------------------------------------------
+// Thin wrappers: the edit itself is $lib/trajectory/anchors', run on this store's anchors, with the
+// history push and the selection change that belong to the generator.
 
 export function moveAnchor(i: number, x: number, y: number) {
-  const a = pursuit.anchors[i];
-  a.x = round(x);
-  a.y = round(y);
+  A.moveAnchor(pursuit.anchors, i, x, y);
 }
 
-/**
- * Drag one of an anchor's tangent handles. Both handles stay collinear: the
- * dragged side sets the shared direction and its own length; the other side
- * keeps its length.
- */
 export function moveHandle(i: number, side: 'out' | 'in', x: number, y: number) {
-  const a = pursuit.anchors[i];
-  const vx = x - a.x;
-  const vy = y - a.y;
-  const len = Math.max(3, Math.hypot(vx, vy));
-  let ang = Math.atan2(vx, vy) * R2D;
-  if (side === 'in') ang += 180; // the in-handle points backward along the path
-  a.ang = round(norm(ang));
-  a[side] = round(len);
+  A.moveHandle(pursuit.anchors, i, side, x, y);
 }
 
 /** Set exact anchor fields from typed input (coordinate / heading / handle boxes). */
 export function editAnchor(i: number, patch: Partial<Anchor>) {
-  const a = pursuit.anchors[i];
-  if (a === undefined) return;
+  if (pursuit.anchors[i] === undefined) return;
   pushHistory('edit:' + i);
-  if (patch.x !== undefined) a.x = round(patch.x);
-  if (patch.y !== undefined) a.y = round(patch.y);
-  if (patch.ang !== undefined) a.ang = round(norm(patch.ang));
-  if (patch.out !== undefined) a.out = round(Math.max(3, patch.out));
-  if (patch.in !== undefined) a.in = round(Math.max(3, patch.in));
-}
-
-/** Snap a coordinate to the nearest multiple of `grid` (0 = no snap). */
-export function snapCoord(v: number, grid: number): number {
-  return grid > 0 ? Math.round(v / grid) * grid : v;
+  A.editAnchor(pursuit.anchors, i, patch);
 }
 
 /** Nudge the selected anchor by (dx,dy) inches; coalesces arrow-key bursts. */
 export function nudgeSelected(dx: number, dy: number) {
   const i = pursuit.selected;
-  if (i === null) return;
-  const a = pursuit.anchors[i];
-  if (!a) return;
+  if (i === null || !pursuit.anchors[i]) return;
   pushHistory('nudge:' + i);
-  a.x = round(a.x + dx);
-  a.y = round(a.y + dy);
+  A.nudgeAnchor(pursuit.anchors, i, dx, dy);
 }
 
-/**
- * Set (or clear, with null) the speed ceiling of the segment LEAVING anchor i —
- * BezierSegment.maxVel, exported verbatim. The last anchor starts no segment,
- * so it has none. To slow a span inside one curve, insertAnchor() at both ends
- * of the span first: the split reproduces the curve exactly and an ordinary
- * joint costs nothing, so the middle piece can be capped on its own.
- */
 export function setSegmentCap(i: number, cap: number | null) {
-  const a = pursuit.anchors[i];
-  if (!a || i >= pursuit.anchors.length - 1) return;
+  if (!pursuit.anchors[i] || i >= pursuit.anchors.length - 1) return;
   pushHistory('cap:' + i);
-  if (cap === null) delete a.segMaxVel;
-  else a.segMaxVel = Math.max(0, round(cap));
+  A.setSegmentCap(pursuit.anchors, i, cap);
 }
 
-/** Force a full stop at the end of the segment leaving anchor i. */
 export function setSegmentStop(i: number, stop: boolean) {
-  const a = pursuit.anchors[i];
-  if (!a || i >= pursuit.anchors.length - 1) return;
+  if (!pursuit.anchors[i] || i >= pursuit.anchors.length - 1) return;
   pushHistory('stop:' + i);
-  if (stop) a.segStopEnd = true;
-  else delete a.segStopEnd;
+  A.setSegmentStop(pursuit.anchors, i, stop);
 }
 
-/** Append an anchor at the end of the spline, tangents along the closing chord. */
 export function appendAnchor(x: number, y: number) {
   pushHistory();
-  const last = pursuit.anchors[pursuit.anchors.length - 1];
-  const chord = Math.max(6, dist(last, { x, y }));
-  const ang = norm(Math.atan2(x - last.x, y - last.y) * R2D);
-  last.out = round(chord * 0.35);
-  pursuit.anchors.push({ x: round(x), y: round(y), ang: round(ang), out: round(chord * 0.35), in: round(chord * 0.35) });
-  pursuit.selected = pursuit.anchors.length - 1;
+  pursuit.selected = A.appendAnchor(pursuit.anchors, x, y);
 }
 
-/** Append a new anchor continuing past the end along the path's exit direction. */
 export function addAnchorEnd() {
-  const n = pursuit.anchors.length;
-  const last = pursuit.anchors[n - 1];
-  const prev = pursuit.anchors[n - 2] ?? last;
-  const d = dir(last.ang);
-  const step = Math.max(18, dist(prev, last) * 0.8);
-  appendAnchor(last.x + d.x * step, last.y + d.y * step);
+  const p = A.nextAnchorPoint(pursuit.anchors);
+  appendAnchor(p.x, p.y);
 }
 
-/** Insert an anchor at the midpoint of the selected segment (else the middle one). */
 export function insertMidpoint() {
-  const n = pursuit.anchors.length;
-  let seg = pursuit.selected !== null && pursuit.selected < n - 1 ? pursuit.selected : Math.floor((n - 1) / 2);
-  seg = Math.max(0, Math.min(n - 2, seg));
-  insertAnchor(seg, 0.5);
+  insertAnchor(A.midpointSegment(pursuit.anchors, pursuit.selected), 0.5);
 }
 
-/**
- * Insert an anchor ON the spline at (segment, t) without changing its shape —
- * de Casteljau split. The neighbors keep their tangent directions; only their
- * handle lengths shrink to the split's control points.
- */
 export function insertAnchor(seg: number, t: number) {
   pushHistory();
-  const a = pursuit.anchors[seg];
-  const b = pursuit.anchors[seg + 1];
-  const [q0, q1, q2, q3] = segControls(a, b);
-  const lerp = (p: Pt, q: Pt): Pt => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t });
-  const l1 = lerp(q0, q1);
-  const h = lerp(q1, q2);
-  const r2 = lerp(q2, q3);
-  const l2 = lerp(l1, h);
-  const r1 = lerp(h, r2);
-  const m = lerp(l2, r1);
-  const ang = norm(Math.atan2(r1.x - l2.x, r1.y - l2.y) * R2D);
-  a.out = round(dist(q0, l1));
-  b.in = round(dist(r2, q3));
-  pursuit.anchors.splice(seg + 1, 0, {
-    x: round(m.x),
-    y: round(m.y),
-    ang: round(ang),
-    in: round(Math.max(3, dist(l2, m))),
-    out: round(Math.max(3, dist(m, r1)))
-  });
-  pursuit.selected = seg + 1;
-}
-
-/**
- * Clear segment properties left on the LAST anchor. It starts no segment, so a
- * cap or stop sitting there exports nothing and setSegmentCap/setSegmentStop
- * refuse to touch it — the field would draw a cap ring with no way to clear it.
- * Deleting or reversing can strand one there, so both call this afterwards.
- */
-function dropStrandedSegProps(anchors: Anchor[]) {
-  const last = anchors[anchors.length - 1];
-  if (!last) return;
-  delete last.segMaxVel;
-  delete last.segStopEnd;
+  pursuit.selected = A.insertAnchor(pursuit.anchors, seg, t);
 }
 
 export function deleteAnchor(i: number) {
   if (pursuit.anchors.length <= 2) return; // keep a valid path
   pushHistory();
-  pursuit.anchors.splice(i, 1);
-  dropStrandedSegProps(pursuit.anchors);
+  A.deleteAnchor(pursuit.anchors, i);
   pursuit.selected = null;
 }
 
 // --- transforms ---------------------------------------------------------------
 
-export type MirrorAxis = 'vertical' | 'horizontal' | 'diag' | 'antidiag' | 'rotate';
-
-/**
- * Mirror the whole path across a field axis (heading 0 = +Y, CW+). Positions and
- * travel directions transform together; handle lengths are unchanged. Diagonals
- * cover VEX's diagonally/rotationally symmetric fields, not just L↔R.
- */
-export function mirrorPath(axis: MirrorAxis) {
+export function mirrorPath(axis: A.MirrorAxis) {
   pushHistory();
-  pursuit.anchors = pursuit.anchors.map((a) => {
-    let x = a.x;
-    let y = a.y;
-    let ang = a.ang;
-    switch (axis) {
-      case 'vertical': // reflect across x = 0 (swap alliance left↔right)
-        x = -a.x;
-        ang = -a.ang;
-        break;
-      case 'horizontal': // reflect across y = 0
-        y = -a.y;
-        ang = 180 - a.ang;
-        break;
-      case 'diag': // reflect across y = x
-        x = a.y;
-        y = a.x;
-        ang = 90 - a.ang;
-        break;
-      case 'antidiag': // reflect across y = -x
-        x = -a.y;
-        y = -a.x;
-        ang = 270 - a.ang;
-        break;
-      case 'rotate': // 180° rotation about the field centre
-        x = -a.x;
-        y = -a.y;
-        ang = a.ang + 180;
-        break;
-    }
-    return { ...a, x: round(x), y: round(y), ang: round(norm(ang)) };
-  });
+  pursuit.anchors = A.mirrorAnchors(pursuit.anchors, axis);
 }
 
-/**
- * Reverse travel direction: flip anchor order, spin each 180°, swap handles.
- *
- * Caps and stops ride on the anchor that STARTS their segment, so they cannot
- * come along with it: geometric segment j is segment n-2-j once reversed, and a
- * stopEnd moves back one further still, onto whatever segment now ARRIVES at the
- * anchor the stop belongs to. A stop at the old finish has nowhere to land —
- * the reversed path starts there, already at rest.
- */
 export function reversePath() {
   pushHistory();
-  const old = pursuit.anchors;
-  const n = old.length;
-  const flipped = old
-    .slice()
-    .reverse()
-    .map((a) => {
-      const b: Anchor = { ...a, ang: round(norm(a.ang + 180)), in: a.out, out: a.in };
-      delete b.segMaxVel;
-      delete b.segStopEnd;
-      return b;
-    });
-  for (let j = 0; j < n - 1; j++) {
-    if (old[j].segMaxVel !== undefined) flipped[n - 2 - j].segMaxVel = old[j].segMaxVel;
-    if (old[j].segStopEnd && n - 3 - j >= 0) flipped[n - 3 - j].segStopEnd = true;
-  }
-  pursuit.anchors = flipped;
+  pursuit.anchors = A.reverseAnchors(pursuit.anchors);
   pursuit.selected = null;
 }
 
@@ -1088,12 +838,12 @@ const PATHS_API = '/api/paths';
 export interface SavedPath {
   name: string;
   savedAt: number;
-  content: string; // JSON of { anchors, params }
+  content: string; // JSON of { anchors }
 }
 
 /** Serialize the current path — the file's whole contents. */
 function serializePath(): string {
-  return JSON.stringify({ anchors: pursuit.anchors, params: pursuit.params });
+  return JSON.stringify({ anchors: pursuit.anchors });
 }
 
 /** Build a tab from a saved path's file text. Clean the moment it's created
@@ -1102,10 +852,11 @@ function serializePath(): string {
  *  corrupt or holds fewer than two usable anchors. */
 function tabFromPathText(text: string, name: string): PathTabState | null {
   try {
-    const d = JSON.parse(text) as { anchors?: unknown; params?: Partial<PursuitPlanParams> };
+    // Older files also carry a `params` block from the removed bake knobs; it is ignored.
+    const d = JSON.parse(text) as { anchors?: unknown };
     const anchors = readAnchors(d.anchors);
     if (!anchors) return null;
-    return tabFrom(name, anchors, { ...DEFAULT_PARAMS, ...(d.params ?? {}) });
+    return tabFrom(name, anchors);
   } catch {
     return null;
   }
@@ -1201,9 +952,10 @@ export async function deletePath(name: string): Promise<void> {
  * its port \u2014 so shipping geometry keeps one implementation of the profile
  * instead of two, and a path stays a few lines instead of a few hundred.
  *
- * Route-level knobs only appear when they differ from PathSettings's own
- * defaults, in which case the bake has to be spelled out; an untouched path is
- * the bare one-liner.
+ * The bake is always the bare createTrajectory(path): there are no route-level
+ * knobs, so a route takes the library's own PathSettings defaults and config.cpp's
+ * chassis constants. Per-segment caps and stops are BezierSegment fields and
+ * ride along on the control points.
  */
 export function exportCpp(): string {
   const plan = getPlan();
@@ -1221,30 +973,18 @@ export function exportCpp(): string {
     })
     .join(',\n');
 
-  // Only the fields that are no longer at their in-struct default.
-  const p = pursuit.params;
-  const cfg: string[] = [];
-  if (p.maxVel !== DEFAULT_PARAMS.maxVel) cfg.push(`.maxVel = ${fmt(p.maxVel)}`);
-  if (p.maxAccel !== DEFAULT_PARAMS.maxAccel) cfg.push(`.maxAccel = ${fmt(p.maxAccel)}`);
-  if (p.velMargin !== DEFAULT_PARAMS.velMargin) cfg.push(`.velMargin = ${fmt(p.velMargin, 2)}`);
-  if (p.endSpeed !== DEFAULT_PARAMS.endSpeed) cfg.push(`.endSpeed = ${fmt(p.endSpeed)}`);
-
-  // The library takes the PathSettings by argument and bakes internally — there is
-  // no longer an overload that accepts a pre-baked row list.
-  const call = cfg.length
-    ? `ramsete.trajectory(${name}, {${cfg.join(', ')}});`
-    : `ramsete.trajectory(${name});`;
-
   const caps = segs.filter((s) => s.maxVel !== undefined).length;
   const capNote = caps ? ` \u00b7 ${caps} capped segment${caps > 1 ? 's' : ''}` : '';
 
   return `// ${segs.length} segment${segs.length > 1 ? 's' : ''} \u00b7 ${plan.total.toFixed(1)}" \u00b7 ~${plan.duration.toFixed(1)}s${capNote}
 // Baked on the brain from these control points \u2014 the speed plan above is what
-// createTrajectory() will produce from them.
+// createTrajectory() will produce from them. Bake once in initialize(), keep the
+// Trajectory, and drive it as often as you like.
 std::vector<BezierSegment> ${name} = {
 ${body}
 };
-${call}`;
+Trajectory ${name}Traj = createTrajectory(${name});
+ramsete.trajectory(${name}Traj);`;
 }
 
 function sanitize(name: string): string {

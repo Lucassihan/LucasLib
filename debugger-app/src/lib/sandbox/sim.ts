@@ -8,13 +8,15 @@
 // Anything the sandbox has to invent about real-world behavior (top speed,
 // weight, heading-correction effort) comes from SimKnobs — the left panel.
 
-import type { ParseResult, CallStmt, ArgValue, StructInit, PathDeclStmt } from './parse';
+import type { ParseResult, CallStmt, ArgValue, StructInit, PathDeclStmt, CreateTrajExpr } from './parse';
 import { STRUCT_FIELDS } from './spec';
 import {
   createTrajectory,
   resolveSpeeds,
   sampleTrajectory,
   trajectoryDuration,
+  trajectoryTailStart,
+  boomerangToPath,
   ramseteError,
   ramseteGain,
   ramseteClockRate,
@@ -26,6 +28,7 @@ import {
   type BezierSegment,
   type PathSettings,
   type RamseteConfig,
+  type Trajectory,
   type TrajPoint
 } from './ramsete';
 
@@ -66,8 +69,8 @@ export interface SimKnobs {
   /** chassis trackwidth, in — derived from robot settings (width − 2), not a knob */
   trackwidth: number;
 
-  // Default exit conditions — what an OMITTED field of a LateralExitConditions /
-  // TurnExitConditions initializer resolves to (mirrors exitConditions.h, but
+  // Default exit conditions — what an OMITTED field of a LateralExitCondition /
+  // TurnExitCondition initializer resolves to (mirrors exitConditions.h, but
   // tunable in the sandbox). Values written explicitly in the code still win.
   ecLatT: number;
   ecLatV: number;
@@ -78,30 +81,16 @@ export interface SimKnobs {
   ecTurnD: number;
   ecTurnWithin: number;
 
-  // trajectory — createTrajectory's own chassis limits (config.cpp
-  // setRamseteSettings). runTrajectory runs the RAMSETE law itself
-  // (a perfect actuator obeys it exactly — see the function's own doc
-  // comment), but the law's constants (b/zeta/vMinGain/clockCoupling) come
-  // straight off DEFAULT_RAMSETE rather than a knob — they're config.cpp's
-  // measured values, not something to retune from the sandbox. The
-  // velocity-controller gains that used to live below are still gone:
-  // nothing reads them (the actuator is perfect, so there is no velocity
-  // loop to tune).
+  // The chassis limits every bake reads (config.cpp setRamseteSettings). The law's own constants
+  // (b/zeta/vMinGain/clockCoupling/exitWindow) stay at DEFAULT_RAMSETE — measured, not tuned here —
+  // and there are no velocity-controller gains: the follower drives a perfect actuator (see
+  // followSchedule). A route's PathSettings are written in the code, on createTrajectory.
   rsMaxVel: number;
   rsMaxAccel: number;
-  // trajectory — profile.h's PathSettings knobs that used to be
-  // reachable through the movement's own (now-removed) `pc` argument. The
-  // C++ still has PathSettings — createTrajectory(path, cfg) still takes one —
-  // but ramsete.trajectory(path, ec) no longer forwards a route-authored one,
-  // so these three sit here at the struct's own in-struct defaults instead.
-  /** fraction of maxVel the ceilings may ask for (PathSettings.velMargin) */
+  /** ramsete.velMargin — fraction of maxVel the profile's ceilings may ask for. A chassis
+   *  constant in config.cpp now, not a route field, so it discounts rsMaxVel and never the
+   *  per-route cap. torqueSlope/torqueFloor moved with it and stay at DEFAULT_RAMSETE. */
   rsVelMargin: number;
-  /** ms of schedule between baked rows (PathSettings.dt) */
-  rsDt: number;
-  /** PathSettings.endSpeed — in/s left in the LAST baked row, for a hot handoff */
-  rsEndSpeed: number;
-  /** PathSettings.finalDistance — in; inside this of the last row the follower parks on moveTo's law. 0 = never. */
-  rsFinalDistance: number;
 
   // ramsete.moveTo — the lyapunov point movement. Unlike trajectory above,
   // this one runs on drivePID / headingPID in VOLTS and never touches the velocity
@@ -144,14 +133,10 @@ export const DEFAULT_KNOBS: SimKnobs = {
   ecTurnD: -1,
   ecTurnWithin: 20,
   // mirror config.cpp's setRamseteSettings()
-  rsMaxVel: 55,
-  rsMaxAccel: 90,
-  // PathSettings's own in-struct defaults (profile.h)
-  rsVelMargin: 0.9,
-  rsDt: 10,
-  rsEndSpeed: 0,
-  rsFinalDistance: 6,
-  rsKLat: 0.02,
+  rsMaxVel: DEFAULT_RAMSETE.maxVel,
+  rsMaxAccel: DEFAULT_RAMSETE.maxAccel,
+  rsVelMargin: DEFAULT_RAMSETE.velMargin,
+  rsKLat: 0.15,
   rsHeadingDisableDist: 0.5,
 };
 
@@ -228,6 +213,8 @@ export interface SimTick {
   stage?: number;
   /** instantaneous travel-arc radius, in */
   arcR?: number;
+  /** RAMSETE follower stage: the law on the schedule, or one of the two PID handoffs */
+  rsStage?: 'schedule' | 'hold' | 'tail';
 }
 
 export interface BoomOverlay {
@@ -256,8 +243,22 @@ export interface SimSegment {
   boom?: BoomOverlay;
   /** governor configs in effect when this movement started (for the PID view) */
   pids?: PidSnapshot;
-  /** trajectory only — the baked schedule, for the field's speed-coloured spline */
+  /** trajectory / ramsete.boomerangTo — the baked schedule, for the field's speed-coloured spline.
+   *  pathName is the std::vector<BezierSegment> it was baked from ('' for boomerangTo). */
   traj?: { rows: TrajPoint[]; pathName: string; profileMaxVel: number };
+  /** ramsete.boomerangTo — the curve it built from the robot's pose, for the field's handles */
+  rsBoom?: RamseteBoomGeo;
+}
+
+export interface RamseteBoomGeo {
+  segs: BezierSegment[];
+  target: { x: number; y: number };
+  heading: number;
+  handleLength1: number;
+  handleLength2: number;
+  padding: number;
+  /** direction of travel at the start, deg — the robot's heading, +180 when backward */
+  startHeading: number;
 }
 
 export interface PidSnapshot {
@@ -362,12 +363,15 @@ export interface PidCfg {
   maxAccelRate: number;
   maxDecelRate: number;
 }
+// pid.cpp's constructor: no slew until a route asks for one. A slew left on here carried the
+// previous movement's output into the next one, which is what made a trajectory's hold stage
+// brake through zero at full speed.
 const defaultPid = (): PidCfg => ({
   targetOffset: 0,
   maxOutput: 12,
   minOutput: 0,
-  maxAccelRate: 0.6,
-  maxDecelRate: 1.2
+  maxAccelRate: 0,
+  maxDecelRate: 0
 });
 
 /** Assignable stage-2 governor (mirrors LucasLib TotalOutput — per-SIDE volts). */
@@ -380,6 +384,7 @@ export interface TotalCfg {
 const defaultTotal = (): TotalCfg => ({ minOutput: 0, maxOutput: 12, maxAccelRate: 0, maxDecelRate: 0 });
 
 const HARD_CAP_MS = 15000; // sim safety net per movement
+const CROSS_ACTIVATE_DIST = 24; // crossed()'s activateDist default, movementUtils.h
 
 // ---------------------------------------------------------------------------
 
@@ -622,7 +627,8 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
    *    fire early (0 = line sits on the target).
    * `hasPointTarget` = false for driveForward()/driveBackward(), which are relative and
    * have no target point — the lib skips cross there rather than testing a line
-   * through the field origin.
+   * through the field origin. crossed() also only counts within 24" of the target
+   * (movementUtils.h's activateDist default), so a far-off robot can't trip it.
    * `err` is the movement's SIGNED lateralError, incl. drivePID.targetOffset.
    */
   function latExit(
@@ -654,7 +660,7 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
       // asymptote to 0 from above and the side test never trips: d = 0 would
       // sit there until the timeout. d > 0 doesn't need it (the line is behind
       // the target, so the robot drives clean through).
-      if (along <= ec.d + 0.1) return 'perpLine';
+      if (along <= ec.d + 0.1 && Math.hypot(tx - pose.x, ty - pose.y) <= CROSS_ACTIVATE_DIST) return 'perpLine';
     }
     st.lastV = vNow; // only on a non-exiting tick, like the lib
     return null;
@@ -665,7 +671,7 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
    * lateral channel on the angular axis.
    *  - SETTLE (v = -1 → off): |ω| is falling AND the error is inside settleWithin AND
    *    |ω| is under ec.v. NOTE ec.v is in RAD/s here, because the lib compares against
-   *    chassis.ω, which updateVelocity() computes in radians — while settleWithin is in
+   *    chassis.ω, which updateω() computes in radians — while settleWithin is in
    *    degrees. vel.w is degrees/s in this sim, hence the D2R.
    *  - ANGLE (d = -1 → off): ungated — fires mid-rotation the moment |error| <= d,
    *    without waiting for the robot to slow.
@@ -694,9 +700,9 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
 
   /**
    * trajectory's `ec` is a real C++ default ARGUMENT (ramseteController.h:
-   * `LateralExitConditions ec = {}`), not a designated initializer the sandbox
+   * `LateralExitCondition ec = {}`), not a designated initializer the sandbox
    * fills in — so an ABSENT argument default-constructs the struct and every
-   * field comes from LateralExitConditions' OWN in-struct defaults in
+   * field comes from LateralExitCondition' OWN in-struct defaults in
    * exitConditions.h, never the left-panel knobs. Filling ecLatD/ecLatWithin in
    * here was a sandbox-only bug: with the ecLatD knob at >= 0 it armed the
    * cross-line exit even though no ec was written, and on a curved path the
@@ -706,7 +712,7 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
    * knob-fallback convention for ITS omitted fields.
    */
   const trajEc = (a: ArgValue | undefined): LatEc =>
-    a === undefined ? { t: 5000, v: 2, d: -1, settleWithin: 12 } : latEc(a);
+    a === undefined ? { t: 5000, v: 1, d: -1, settleWithin: 6 } : latEc(a);
 
   // --- movement primitives (each returns exit reason) ---
 
@@ -1161,143 +1167,109 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
     };
   }
 
+  // The chassis constants every bake and every follow reads (config.cpp's setRamseteSettings).
+  // b / zeta / vMinGain / clockCoupling / exitWindow are the library's measured values, not knobs.
+  const rc: RamseteConfig = {
+    ...DEFAULT_RAMSETE,
+    trackwidth: knobs.trackwidth,
+    maxVel: knobs.rsMaxVel,
+    maxAccel: knobs.rsMaxAccel,
+    velMargin: knobs.rsVelMargin
+  };
+
+  /** A PathSettings argument — inline `{…}`, a declared name, or absent — as createTrajectory's input. */
+  function pathSettingsOf(ref: CreateTrajExpr['settings'] | ArgValue | undefined): Partial<PathSettings> {
+    if (!ref) return {};
+    if (ref.kind === 'ident') {
+      const decl = parsed.settings[ref.name];
+      return decl ? (structVals('pathSettings', { kind: 'struct', init: decl.init }) as unknown as Partial<PathSettings>) : {};
+    }
+    if (ref.kind === 'struct') return structVals('pathSettings', ref) as unknown as Partial<PathSettings>;
+    return {};
+  }
+
+  /** createTrajectory(path, backward, pathSettings) — null when the path isn't declared. */
+  function bakeExpr(expr: CreateTrajExpr): { traj: Trajectory; pathName: string; maxVel: number } | null {
+    const decl = expr.path ? parsed.paths[expr.path.name] : undefined;
+    if (!decl) return null;
+    const settings = pathSettingsOf(expr.settings);
+    const traj = createTrajectory(pathFromDecl(decl), expr.backward?.value ?? false, settings, rc);
+    return { traj, pathName: decl.name, maxVel: resolveSpeeds(settings, rc).maxVel };
+  }
+
+  function resetSynth() {
+    dSynth = makeSynth(knobs.driveKp, false);
+    tSynth = makeSynth(knobs.headingKp, true);
+  }
+
   /**
-   * trajectory — bakes exactly as the lib does, then runs the actual
-   * RAMSETE law (sandbox/ramsete.ts's ramseteError/ramseteGain/ramseteClockRate/
-   * ramseteTargetV/ramseteTargetOmega, ported line-for-line from the library)
-   * against a PERFECT actuator: whatever (v, ω) the law commands, the
-   * drivetrain delivers exactly — no velocity controllers, no volts, no
-   * acceleration limit, no governTotal. That is deliberate, not a shortcut:
-   * with the law running and the plant perfect, a path whose first control
-   * point sits away from the robot no longer teleports it there — the robot
-   * converges onto the schedule the way the law converges the real robot in
-   * the field, and with zero initial error (the common case: the first
-   * anchor IS the robot's pose) the feedback terms are all zero and the
-   * robot rides the schedule exactly as it did before this change — the
-   * commanded (v, ω) collapse to (v_d, ω_d) and integrate to the same track.
+   * Ramsete::trajectory (src/ramsete/movement/trajectory.cpp), the loop shared by
+   * ramsete.trajectory and ramsete.boomerangTo. Three stages, in order:
    *
-   * Returns null when the bake comes back with fewer than 2 rows, exactly
-   * like the lib's early `if (traj.size() < 2) return;` — the caller emits no
-   * segment for the statement in that case.
+   *  - SCHEDULE: the RAMSETE law against a PERFECT actuator — whatever (v, ω) the law commands
+   *    is what the robot does, so a robot that starts on the path rides it exactly and one that
+   *    starts off it converges the way the law converges the real robot.
+   *  - TAIL (straightTail > 0, boomerangTo's padding): once the reference reaches the straight
+   *    run, driveForward's body — drivePID on the distance left along the last row's heading,
+   *    headingPID holding that heading, blendOutputs' default cosine.
+   *  - HOLD (holdDistance > 0, no tail): once the reference has holdDistance of arc left,
+   *    moveTo's close stage — the heading the robot has is latched and drivePID drives the
+   *    tracked inches to the finish.
+   *
+   * Both handoffs are clock times picked at bake time (trajectoryTailStart), so a route that
+   * flies past its own finish early cannot hand over on the flyby, and neither runs on a hot exit.
+   * Until the reference is within exitWindow of the end only the timeout is armed.
    */
-  function runTrajectory(
-    path: BezierSegment[],
-    pathName: string,
-    ecArg: ArgValue | undefined,
-    chaseEffort: number,
-    ticks: SimTick[]
-  ): { exit: string; traj: { rows: TrajPoint[]; pathName: string; profileMaxVel: number } } | null {
-    // createTrajectory only reads trackwidth/maxVel/maxAccel off the
-    // RamseteConfig — the tracking-law fields (b/zeta/vMinGain/clockCoupling)
-    // are never consulted by the bake, so they're filled from the library's
-    // own measured constants rather than from a left-panel knob.
-    const rc: RamseteConfig = {
-      trackwidth: knobs.trackwidth,
-      maxVel: knobs.rsMaxVel,
-      maxAccel: knobs.rsMaxAccel,
-      sampleRate: knobs.rsDt,
-      b: DEFAULT_RAMSETE.b,
-      zeta: DEFAULT_RAMSETE.zeta,
-      vMinGain: DEFAULT_RAMSETE.vMinGain,
-      clockCoupling: DEFAULT_RAMSETE.clockCoupling
-    };
-    // The PathSettings fields a route would author. ramsete.trajectory takes the
-    // struct by argument in the C++; the sandbox has no place to type one yet, so
-    // these ride the left-panel knobs instead.
-    const pcPartial: Partial<PathSettings> = {
-      velMargin: knobs.rsVelMargin,
-      dt: knobs.rsDt,
-      endSpeed: knobs.rsEndSpeed,
-      finalDistance: knobs.rsFinalDistance
-    };
-    // createTrajectory applies the global drive direction itself now. The bake flips those rows'
-    // heading 180 and signs their v negative, so the robot's pose heading is ALREADY nose-last —
-    // nothing downstream needs to flip the drawing.
-    const traj = createTrajectory(path, pcPartial, rc, gBack);
-    if (traj.length < 2) return null;
-
-    // For the field overlay's speed colouring — the RESOLVED ceiling.
-    const profileMaxVel = resolveSpeeds(pcPartial, rc).maxVel;
-
+  function followSchedule(traj: Trajectory, ec: LatEc, effort: number, ticks: SimTick[]): string {
     const finish = traj[traj.length - 1];
     const duration = trajectoryDuration(traj);
+    // The sign BIT: a reversed schedule that ends at rest bakes to -0, and -0 < 0 is false.
+    const endsBackward = finish.v < 0 || Object.is(finish.v, -0);
+    const endsAtRest = Math.abs(finish.v) < 0.5;
 
-    // A reversed finish row means this schedule ends driving backward — used
-    // by latExit's cross-line test, same as every other movement here.
-    // The sign BIT, not `< 0`: a reversed schedule that ends at rest bakes to
-    // negative zero, and -0 < 0 is false, so the comparison alone reads the
-    // movement as forward and the chase drives at the target nose-first while
-    // the robot is parked nose-last. trajectory.cpp uses std::signbit here.
-    const backward = finish.v < 0 || Object.is(finish.v, -0);
+    const tailStart = trajectoryTailStart(traj, traj.straightTail);
+    const holdStart = trajectoryTailStart(traj, traj.holdDistance);
+    const tailArmed = endsAtRest && tailStart >= 0;
+    const holdArmed = endsAtRest && holdStart >= 0 && !tailArmed;
+    let holding = false;
+    let tailing = false;
 
-    const ec = trajEc(ecArg);
-    const est = newExitState();
-    let refClock = 0;
-
-    // PathSettings.finalDistance: inside this of the last row the follower stops
-    // tracking the schedule and parks on moveTo's law, which is the only half of
-    // this that can settle. Never on a hot exit — a nonzero endSpeed means the
-    // robot is meant to still be moving. Phase 2 leaves the perfect actuator
-    // behind: it runs drivePID / headingPID in volts, exactly as the C++ does.
-    const chaseArmed = Math.abs(finish.v) < 0.5 && knobs.rsFinalDistance > 0;
-    let chasing = false;
-    let chaseOff = 0;
-    let close = false;
-    let heldHeading = 0;
+    // trajectory.cpp never reads drivePID.targetOffset, and never zeroes it either.
+    let targetH = finish.heading;
     let straightDist = 0;
     let trackX = 0;
     let trackY = 0;
 
+    const est = newExitState();
+    let refClock = 0;
+
     for (;;) {
-      if (chasing) {
-        const e = moveToError(finish.x, finish.y, pose, backward);
-
-        let le = 0;
-        let he = 0;
-
-        if (!close) {
-          he = e.heading;
-          le = e.distance + (backward ? -chaseOff : chaseOff);
-          if (Math.abs(e.distance) < knobs.headingDisableDist) {
-            close = true;
-            heldHeading = pose.h;
-            straightDist = le;
-            trackX = pose.x;
-            trackY = pose.y;
-          }
+      if (holding || tailing) {
+        const he = wrap(targetH - pose.h);
+        const hr = targetH * D2R;
+        let le: number;
+        if (tailing) {
+          // The distance left ALONG the held heading, so it goes negative once past the target.
+          le = (finish.x - pose.x) * Math.sin(hr) + (finish.y - pose.y) * Math.cos(hr);
+        } else {
+          le = straightDist - ((pose.x - trackX) * Math.sin(hr) + (pose.y - trackY) * Math.cos(hr));
         }
+        // drivePID's governor runs before the cosine in both stages: the tail's comes from
+        // blendOutputs' default cosineScaling, the hold multiplies it in by hand.
+        const dp = Math.cos(he * D2R) * govern('drive', (Math.sign(le) || 1) * lateralPowMag(le));
+        const tp = govern('heading', clamp(he * knobs.headingKp * effort, 12));
+        step(ticks, dp, tp, 'heading', { de: le, he }, { raw: true });
+        ticks[ticks.length - 1].rsStage = tailing ? 'tail' : 'hold';
 
-        if (close) {
-          he = wrap(heldHeading - pose.h);
-          const hr2 = heldHeading * D2R;
-          const traveled = (pose.x - trackX) * Math.sin(hr2) + (pose.y - trackY) * Math.cos(hr2);
-          le = straightDist - traveled;
-        }
-
-        const vGov = govern('drive', (Math.sign(le) || 1) * lateralPowMag(le));
-        const v = Math.cos(he * D2R) * vGov;
-        let tp = govern('heading', clamp(he * knobs.headingKp * chaseEffort, 12));
-        if (!close) tp += moveToTurn(e, v, knobs.rsKLat);
-
-        step(ticks, v, tp, 'heading', { de: le, he }, { raw: true });
-        t += TICK;
-
-        const exit = latExit(ec, est, le, finish.x, finish.y, backward);
+        const exit = latExit(ec, est, le, finish.x, finish.y, endsBackward);
         if (exit) {
-          // trajectory.cpp names ANY exit taken during the chase "chase" — which
-          // ec tripped is already readable off the movement's armed conditions.
-          // The sim's own HARD_CAP net has no counterpart in the lib, so it stays
-          // visible rather than hiding behind that label.
-          const reason = t - est.start >= HARD_CAP_MS ? exit : 'chase';
-          return { exit: reason, traj: { rows: traj, pathName, profileMaxVel } };
+          // The sim's own HARD_CAP net has no counterpart in the lib, so it stays visible.
+          if (t - est.start >= HARD_CAP_MS) return exit;
+          return tailing ? 'padding' : 'hold';
         }
         continue;
       }
 
-      // Sample the schedule at the REFERENCE clock (not real time — the clock
-      // itself is adaptive, see ramseteClockRate), then run the law exactly
-      // as trajectory.cpp does: robot-frame error, the scheduled gain,
-      // the two feedback halves.
       const ref = sampleTrajectory(traj, refClock);
       const err = ramseteError(ref, pose);
       const k = ramseteGain(ref, rc);
@@ -1305,9 +1277,6 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
       const targetV = ramseteTargetV(ref, err, k);
       const targetOmega = ramseteTargetOmega(ref, err, k, rate, rc);
 
-      // Perfect actuator: the drivetrain delivers exactly what the law asked
-      // for, so there is no velocity controller / volts / accel-limit stage
-      // between the law and the plant.
       vel.v = targetV;
       vel.w = targetOmega;
       pose.h += vel.w * DT;
@@ -1315,37 +1284,44 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
       pose.x += vel.v * Math.sin(hr) * DT;
       pose.y += vel.v * Math.cos(hr) * DT;
 
-      // Report the law's commanded (v, ω), in the same volts-equivalent scale
-      // every other movement's dp/tp graph uses.
+      // The law's command in the volts-equivalent scale every other movement's graphs use. The
+      // side slew state follows it, as governOutputs' lastLeftOut/lastRightOut would.
       const dp = (targetV / maxSpeedEff) * 12;
       const tp = (targetOmega / maxWEff) * 12;
-      ticks.push({ t, x: pose.x, y: pose.y, h: pose.h, de: 0, he: 0, dp, tp });
+      totLast.l = dp + tp;
+      totLast.r = dp - tp;
+      ticks.push({ t, x: pose.x, y: pose.y, h: pose.h, dp, tp, rsStage: 'schedule' });
       t += TICK;
-
-      // The settle exit measures against the schedule's last row — computed
-      // AFTER the step, from the just-updated pose, same as the lib's
-      // `lateralError = hypot(finish.x - chassis.x, finish.y - chassis.y);`.
-      const lateralError = Math.hypot(finish.x - pose.x, finish.y - pose.y);
 
       refClock += DT * rate;
 
-      // The REFERENCE has to be in the endzone too, not just the robot: a route
-      // that doubles back past its own finish would otherwise hand off on the
-      // flyby and abandon the rest of the path.
-      const refToFinish = Math.hypot(finish.x - ref.x, finish.y - ref.y);
-      if (chaseArmed && lateralError < knobs.rsFinalDistance && refToFinish < knobs.rsFinalDistance) {
-        chasing = true;
-        chaseOff = takeOffset('drive');
+      // Handing off outranks finishing: the tick that opens the gate must not also end the movement.
+      if (tailArmed && refClock >= tailStart) {
+        tailing = true;
+        resetSynth();
+        continue;
+      }
+      if (holdArmed && refClock >= holdStart) {
+        // moveTo's snap: latch the heading the robot has and the distance it still has to cover,
+        // measured from the ROBOT, which may be a few inches behind the reference.
+        holding = true;
+        targetH = pose.h;
+        straightDist = Math.hypot(finish.x - pose.x, finish.y - pose.y) * (endsBackward ? -1 : 1);
+        trackX = pose.x;
+        trackY = pose.y;
+        resetSynth();
         continue;
       }
 
-      // The schedule is the finish line; checkLateralExit is the safety bound
-      // on top (and, via latExit's HARD_CAP_MS check, the sim's own net). The
-      // C++ default argument ({.t = 10000, .v = -1}) disables settle, which is
-      // what keeps a route from exiting early while the robot is still
-      // converging onto the schedule instead of already riding it.
-      const exit = refClock >= duration ? 'schedule' : latExit(ec, est, lateralError, finish.x, finish.y, backward, true);
-      if (exit) return { exit, traj: { rows: traj, pathName, profileMaxVel } };
+      if (refClock >= duration) return 'schedule';
+
+      // Settle and line cross mean "arrived", which the robot cannot have done while the reference
+      // is more than exitWindow from the last row — so until then only the timeout is armed.
+      const nearEnd = (duration - refClock) * 1000 <= rc.exitWindow;
+      const armed = nearEnd ? ec : { ...ec, v: -1, d: -1 };
+      const lateralError = Math.hypot(finish.x - pose.x, finish.y - pose.y);
+      const exit = latExit(armed, est, lateralError, finish.x, finish.y, endsBackward);
+      if (exit) return exit;
     }
   }
 
@@ -1399,6 +1375,7 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
     let exit = 'settle';
     let boom: BoomOverlay | undefined;
     let traj: SimSegment['traj'];
+    let rsBoom: RamseteBoomGeo | undefined;
 
     switch (s.fn) {
       case 'face': {
@@ -1459,8 +1436,8 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
       case 'driveBackward': {
         const backward = s.fn === 'driveBackward';
         ranBack = backward;
-        const heading = s.args[1] && s.args[1].kind === 'num' ? s.args[1].lit.value : pose.h;
-        const ec = latEc(s.args[2]);
+        const ec = latEc(s.args[1]);
+        const heading = s.args[2] && s.args[2].kind === 'num' ? s.args[2].lit.value : pose.h;
         const bs = structVals('blend', s.args[3]);
         exit = runDrive(
           argNum(s.args[0], 0),
@@ -1511,14 +1488,33 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
       }
       case 'ramsete.trajectory': {
         const a0 = s.args[0];
-        const decl = a0?.kind === 'ident' ? parsed.paths[a0.name] : undefined;
-        if (!decl) continue; // unresolved path name — already flagged by the parser
-        const r = runTrajectory(pathFromDecl(decl), decl.name, s.args[1], efforts[i] ?? knobs.moveToHeadingEffort, ticks);
-        // fewer than 2 baked rows: the lib's trajectory returns early
-        // before doing anything, so the sandbox emits no segment either.
-        if (!r) continue;
-        exit = r.exit;
-        traj = r.traj;
+        const expr = a0?.kind === 'createTraj' ? a0.expr : a0?.kind === 'ident' ? parsed.trajs[a0.name]?.expr : undefined;
+        const baked = expr ? bakeExpr(expr) : null;
+        // unresolved, or fewer than 2 rows: the lib's trajectory returns before doing anything
+        if (!baked || baked.traj.length < 2) continue;
+        ranBack = baked.traj[baked.traj.length - 1].v < 0 || Object.is(baked.traj[baked.traj.length - 1].v, -0);
+        exit = followSchedule(baked.traj, trajEc(s.args[1]), efforts[i] ?? knobs.moveToHeadingEffort, ticks);
+        traj = { rows: baked.traj, pathName: baked.pathName, profileMaxVel: baked.maxVel };
+        break;
+      }
+      case 'ramsete.boomerangTo': {
+        // src/ramsete/movement/boomerangTo.cpp: build the curve from where the robot stands, bake
+        // it under the GLOBAL backward, and hand it to the trajectory loop with padding as its tail.
+        const tx = argNum(s.args[0], 0);
+        const ty = argNum(s.args[1], 0);
+        const heading = argNum(s.args[2], 0);
+        const h1 = argNum(s.args[3], 0);
+        const h2 = argNum(s.args[4], 0);
+        const padding = argNum(s.args[5], 0);
+        const startHeading = pose.h + (gBack ? 180 : 0);
+        const segs = boomerangToPath(pose.x, pose.y, startHeading, tx, ty, heading, h1, h2, padding);
+        const settings = pathSettingsOf(s.args[6]);
+        const baked = createTrajectory(segs, gBack, settings, rc);
+        if (baked.length < 2) continue;
+        baked.straightTail = padding;
+        exit = followSchedule(baked, trajEc(s.args[7]), efforts[i] ?? knobs.moveToHeadingEffort, ticks);
+        traj = { rows: baked, pathName: '', profileMaxVel: resolveSpeeds(settings, rc).maxVel };
+        rsBoom = { segs, target: { x: tx, y: ty }, heading, handleLength1: h1, handleLength2: h2, padding, startHeading };
         break;
       }
       case 'voldrive': {
@@ -1582,7 +1578,8 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
       backward: ranBack,
       boom,
       pids: pidsSnap,
-      traj
+      traj,
+      rsBoom
     });
   }
 

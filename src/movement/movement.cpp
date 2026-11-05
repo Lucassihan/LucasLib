@@ -5,6 +5,7 @@
 #include "misc/util.h"
 #include "movement/exitConditions.h"
 #include "debugger/debugger.h"
+#include "movementUtils.h"
 #include <cmath>
 #include <algorithm>
 
@@ -15,9 +16,9 @@
 //     | |  | |  | |  _  /| . ` |\___ \ 
 //     | |  | |__| | | \ \| |\  |____) |
 //     |_|   \____/|_|  \_\_| \_|_____/ 
-////////////////////////////////////////////                              
+////////////////////////////////////////////    
 
-void face(double heading, TurnExitConditions ec, int direction) {
+void face(double heading, TurnExitCondition ec, int direction, bool (*customExitCondition)()){
     double startTime = Brain.timer(msec);
     clearAllValues();
     debugger::moveTurn("face", heading, ec);
@@ -42,7 +43,7 @@ void face(double heading, TurnExitConditions ec, int direction) {
         voltageDrive(leftOut, rightOut);
 
         //check exit conditions
-        exitConditionFulfilled = checkTurnExit(ec, startTime);
+        exitConditionFulfilled = checkTurnExit(ec, startTime) or (customExitCondition and customExitCondition());
 
         delay(10);
     }
@@ -50,7 +51,7 @@ void face(double heading, TurnExitConditions ec, int direction) {
     voltageDrive(0,0); //stop the motors when the movement ends
 }
 
-void facePoint(double x, double y, TurnExitConditions ec, int direction) {
+void facePoint(double x, double y, TurnExitCondition ec, int direction, bool (*customExitCondition)()) {
     double startTime = Brain.timer(msec);
     clearAllValues();
     target.x = x;
@@ -77,7 +78,7 @@ void facePoint(double x, double y, TurnExitConditions ec, int direction) {
         voltageDrive(leftOut, rightOut);
 
         //check exit conditions
-        exitConditionFulfilled = checkTurnExit(ec, startTime);
+        exitConditionFulfilled = checkTurnExit(ec, startTime) or (customExitCondition and customExitCondition());
 
         delay(10);
     }
@@ -85,11 +86,11 @@ void facePoint(double x, double y, TurnExitConditions ec, int direction) {
     voltageDrive(0,0); //stop the motors when the movement ends
 }
 
-void facePoint(BoomParams bp, TurnExitConditions ec, int direction) {
-    facePoint(getBoomLeadX(bp, backward), getBoomLeadY(bp, backward), ec, direction);
+void facePoint(BoomParams bp, TurnExitCondition ec, int direction, bool (*customExitCondition)()) {
+    facePoint(getBoomLeadX(bp, backward), getBoomLeadY(bp, backward), ec, direction, customExitCondition);
 }
 
-void swingOnLeft(double heading, TurnExitConditions ec, double partiality, int direction) {
+void swingOnLeft(double heading, TurnExitCondition ec, double partiality, int direction, bool (*customExitCondition)()) {
     double startTime = Brain.timer(msec);
     clearAllValues();
     debugger::moveTurn("swingOnLeft", heading, ec, partiality);
@@ -115,7 +116,7 @@ void swingOnLeft(double heading, TurnExitConditions ec, double partiality, int d
         voltageDrive(leftOut, rightOut, true);
 
         //check exit conditions
-        exitConditionFulfilled = checkTurnExit(ec, startTime);
+        exitConditionFulfilled = checkTurnExit(ec, startTime) or (customExitCondition and customExitCondition());
 
         delay(10);
     }
@@ -123,7 +124,7 @@ void swingOnLeft(double heading, TurnExitConditions ec, double partiality, int d
     voltageDrive(0,0); //stop the motors when the movement ends
 }
 
-void swingOnRight(double heading, TurnExitConditions ec, double partiality, int direction) {
+void swingOnRight(double heading, TurnExitCondition ec, double partiality, int direction, bool (*customExitCondition)()) {
     double startTime = Brain.timer(msec);
     clearAllValues();
     debugger::moveTurn("swingOnRight", heading, ec, partiality);
@@ -149,7 +150,7 @@ void swingOnRight(double heading, TurnExitConditions ec, double partiality, int 
         voltageDrive(leftOut, rightOut, true);
 
         //check exit conditions
-        exitConditionFulfilled = checkTurnExit(ec, startTime);
+        exitConditionFulfilled = checkTurnExit(ec, startTime) or (customExitCondition and customExitCondition());
 
         delay(10);
     }
@@ -157,7 +158,7 @@ void swingOnRight(double heading, TurnExitConditions ec, double partiality, int 
     voltageDrive(0,0); //stop the motors when the movement ends
 }
 
-void swingOnLeftToPoint(double x, double y, TurnExitConditions ec, double partiality, int direction) {
+void swingOnLeftToPoint(double x, double y, TurnExitCondition ec, double partiality, int direction, bool (*customExitCondition)()) {
     double startTime = Brain.timer(msec);
     clearAllValues();
     target.x = x;
@@ -185,7 +186,7 @@ void swingOnLeftToPoint(double x, double y, TurnExitConditions ec, double partia
         voltageDrive(leftOut, rightOut);
 
         //check exit conditions
-        exitConditionFulfilled = checkTurnExit(ec, startTime);
+        exitConditionFulfilled = checkTurnExit(ec, startTime) or (customExitCondition and customExitCondition());
 
         delay(10);
     }
@@ -193,7 +194,7 @@ void swingOnLeftToPoint(double x, double y, TurnExitConditions ec, double partia
     voltageDrive(0,0); //stop the motors when the movement ends
 }
 
-void swingOnRightToPoint(double x, double y, TurnExitConditions ec, double partiality, int direction) {
+void swingOnRightToPoint(double x, double y, TurnExitCondition ec, double partiality, int direction, bool (*customExitCondition)()) {
     double startTime = Brain.timer(msec);
     clearAllValues();
     target.x = x;
@@ -221,7 +222,7 @@ void swingOnRightToPoint(double x, double y, TurnExitConditions ec, double parti
         voltageDrive(leftOut, rightOut);
 
         //check exit conditions
-        exitConditionFulfilled = checkTurnExit(ec, startTime);
+        exitConditionFulfilled = checkTurnExit(ec, startTime) or (customExitCondition and customExitCondition());
 
         delay(10);
     }
@@ -238,7 +239,7 @@ void swingOnRightToPoint(double x, double y, TurnExitConditions ec, double parti
 //  |______/_/    \_\_|  |______|_|  \_\/_/    \_\______| |_|  |_|\____/   \/   |______|_|  |_|______|_| \_|  |_| |_____/ 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////        
 
-void driveForward(double distance, LateralExitConditions ec, double heading, BlendSettings bs) {
+void driveForward(double distance, LateralExitCondition ec, double heading, BlendSettings bs, bool (*customExitCondition)()) {
     double startTime = Brain.timer(msec);
     clearAllValues();
     target.h = heading;
@@ -266,7 +267,8 @@ void driveForward(double distance, LateralExitConditions ec, double heading, Ble
 
         //check exit conditions
         exitConditionFulfilled = checkLateralExit(ec, startTime, false)
-                                 or fabs(lateralError) < ec.d;
+                                 or fabs(lateralError) < ec.d
+                                 or (customExitCondition and customExitCondition());
 
         delay(10);
     }
@@ -274,7 +276,7 @@ void driveForward(double distance, LateralExitConditions ec, double heading, Ble
     voltageDrive(0,0); //stop the motors when the movement ends
 }
 
-void driveBackward(double distance, LateralExitConditions ec, double heading, BlendSettings bs) {
+void driveBackward(double distance, LateralExitCondition ec, double heading, BlendSettings bs, bool (*customExitCondition)()) {
     double startTime = Brain.timer(msec);
     clearAllValues();
     target.h = heading;
@@ -302,7 +304,8 @@ void driveBackward(double distance, LateralExitConditions ec, double heading, Bl
 
         //check exit conditions
         exitConditionFulfilled = checkLateralExit(ec, startTime, false)
-                                 or fabs(lateralError) < ec.d;
+                                 or fabs(lateralError) < ec.d
+                                 or (customExitCondition and customExitCondition());
 
         delay(10);
     }
@@ -310,8 +313,8 @@ void driveBackward(double distance, LateralExitConditions ec, double heading, Bl
     voltageDrive(0,0); //stop the motors when the movement ends
 }
 
-double turnDisableLength = 6;        // moveTo: within this distance, stop point-aiming and hold a fixed heading
-void moveTo(double x, double y, LateralExitConditions ec, BlendSettings bs) {
+double turnDisableLength = 6;
+void moveTo(double x, double y, LateralExitCondition ec, BlendSettings bs, bool (*customExitCondition)()) {
     double startTime = Brain.timer(msec);
     clearAllValues();
     target.x = x;
@@ -322,7 +325,6 @@ void moveTo(double x, double y, LateralExitConditions ec, BlendSettings bs) {
     lateralError = chassis.distanceTo(target.x, target.y, backward);
 
     while (not exitConditionFulfilled) {
-        //calculate lateral and heading error: while far from the target, both are point based
         if (not close) {
             headingError = chassis.wrappedPointHeadingError(target.x, target.y, backward);
             lateralError = chassis.distanceTo(target.x, target.y, backward) + (backward ? -drivePID.targetOffset : drivePID.targetOffset);
@@ -335,7 +337,6 @@ void moveTo(double x, double y, LateralExitConditions ec, BlendSettings bs) {
             }
         }
 
-        //once close, both come off the latched heading and straight-line distance instead
         if (close) {
             headingError = chassis.wrappedHeadingError(target.h);
             lateralError = targetStraightDistance - chassis.yInchesTracked;
@@ -355,7 +356,7 @@ void moveTo(double x, double y, LateralExitConditions ec, BlendSettings bs) {
         voltageDrive(leftOut, rightOut);
 
         //check exit conditions
-        exitConditionFulfilled = checkLateralExit(ec, startTime);
+        exitConditionFulfilled = checkLateralExit(ec, startTime) or (customExitCondition and customExitCondition());
 
         delay(10);
     }
@@ -375,7 +376,7 @@ void moveTo(double x, double y, LateralExitConditions ec, BlendSettings bs) {
 // distance factor) never springs back out if chasing the lead briefly increases
 // the robot's distance to the target.
 void boomerangTo(BoomParams bp,
-                 LateralExitConditions ec) {
+                 LateralExitCondition ec, bool (*customExitCondition)()) {
     double x = bp.x;
     double y = bp.y;
     double heading = bp.heading;
@@ -465,8 +466,11 @@ void boomerangTo(BoomParams bp,
         drivePow = drivePID.calculateOutput(lateralError);
 
         // --- Centripetal slip cap: v_max = sqrt(grip * |r|). Skip right at the end. ---
+        // r is v/ω now, so it collapses to 0 at a standstill; below a crawl there is no slip to
+        // cap anyway, and capping there would clamp drivePow to 0 and never let the robot start.
         double maxSlip = 0;  // 0 = cap inactive (used for debugger telemetry)
-        if (bp.leadChasePowerLimit > 0 and (not closeEnd or distEnd >= 0.7)) {
+        if (bp.leadChasePowerLimit > 0 and (not closeEnd or distEnd >= 0.7)
+            and fabs(chassis.v) > 1.0) {
             maxSlip = sqrt(bp.leadChasePowerLimit * fabs(chassis.travelArcRadius()));
             if (fabs(drivePow) > maxSlip) {
                 drivePow = sign(drivePow) * maxSlip;
@@ -499,7 +503,7 @@ void boomerangTo(BoomParams bp,
         voltageDrive(leftOut, rightOut);
 
         //check exit conditions
-        exitConditionFulfilled = checkLateralExit(ec, startTime);
+        exitConditionFulfilled = checkLateralExit(ec, startTime) or (customExitCondition and customExitCondition());
 
         delay(10);
     }

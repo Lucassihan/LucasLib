@@ -64,7 +64,7 @@ void PID::tempConstants(double kP, double kI, double kD) {
 void PID::clearAllValues() {
     sumError = 0;
     lastError = 0;
-    // prevOutput = 0; important: prevOutput is NOT cleared, so slew carries between movements.
+    // prevOutput = 0; prevOutput is NOT cleared, so slew carries between movements.
     firstCycle = true;
     useTempConstants = false;
     error = 0;

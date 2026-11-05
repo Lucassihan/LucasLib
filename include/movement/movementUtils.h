@@ -57,4 +57,4 @@ double getBoomLeadX(BoomParams bp, bool backward = false);
 double getBoomLeadY(BoomParams bp, bool backward = false);
 
 //Lil perp line cross function for u to use
-bool crossed(double x, double y, double crossD);
+bool crossed(double x, double y, double crossD, double activateDist = 24);

@@ -60,16 +60,15 @@ static std::vector<double> arcSpacedParams(const BezierSegment& seg, int count) 
 
 // Fraction of the motor's torque — so of the acceleration budget — still
 // available at this fraction of free speed.
-static double torqueFraction(double speedFraction, const PathSettings& pathSettings) {
-    double left = 1.0 - pathSettings.torqueSlope * fabs(speedFraction);
-    return std::max(left, pathSettings.torqueFloor);
+static double torqueFraction(double speedFraction) {
+    double left = 1.0 - ramsete.torqueSlope * fabs(speedFraction);
+    return std::max(left, ramsete.torqueFloor);
 }
 
 static void resolveConfig(PathSettings& pathSettings) {
     if (pathSettings.maxVel     < 0) pathSettings.maxVel     = ramsete.maxVel;
     if (pathSettings.maxAccel   < 0) pathSettings.maxAccel   = ramsete.maxAccel;
     if (pathSettings.maxDecel   < 0) pathSettings.maxDecel   = pathSettings.maxAccel;
-    if (pathSettings.trackwidth < 0) pathSettings.trackwidth = ramsete.trackwidth;
     if (pathSettings.dt         < 0) pathSettings.dt         = ramsete.sampleRate;
 }
 
@@ -87,14 +86,18 @@ static double passArcStep(const PathSettings& pathSettings) {
 
 // Ceilings 1 and 2, evaluated at one sample.
 static double speedCeiling(double curvature, const BezierSegment& seg, const PathSettings& pathSettings) {
-    double top = pathSettings.maxVel * pathSettings.velMargin;
+    // Outer-wheel saturation. The margin comes off the CHASSIS's free speed, because that is the
+    // wall the outer wheel actually hits — a route that asks for 60 has not made the robot slower.
+    double bend = fabs(curvature);
+    double top  = ramsete.maxVel * ramsete.velMargin / (1.0 + bend * ramsete.trackwidth / 2.0);
+
+    // The authored ceilings, route then segment. Flat caps on the centre's speed, so no margin and
+    // no curvature discount: the author already said the number they wanted.
+    top = std::min(top, pathSettings.maxVel);
 
     if (seg.maxVel > 0) {
         top = std::min(top, seg.maxVel);
     }
-
-    double bend = fabs(curvature);
-    top = std::min(top, pathSettings.maxVel * pathSettings.velMargin / (1.0 + bend * pathSettings.trackwidth / 2.0));
 
     return top;
 }
@@ -222,10 +225,14 @@ static std::vector<TrajPoint> resampleByTime(const std::vector<TrajPoint>& arc, 
     return out;
 }
 
-Trajectory createTrajectory(const std::vector<BezierSegment>& path, PathSettings pathSettings,
-                            bool backward) {
+Trajectory createTrajectory(const std::vector<BezierSegment>& path, PathSettings pathSettings) {
+    return createTrajectory(path, false, pathSettings);
+}
+
+Trajectory createTrajectory(const std::vector<BezierSegment>& path, bool backward,
+                            PathSettings pathSettings) {
     Trajectory out;
-    out.finalDistance = pathSettings.finalDistance;
+    out.holdDistance = pathSettings.holdDistance;
 
     std::vector<TrajPoint> traj;
     if (path.empty()) {
@@ -258,9 +265,9 @@ Trajectory createTrajectory(const std::vector<BezierSegment>& path, PathSettings
     // Ceiling 3, forward: how fast can I be here given how fast I was there, and
     // given how much torque the motors still have at that speed.
     std::vector<double> speed(count, 0.0);
-    speed[0] = std::min(pathSettings.startSpeed, samples[0].ceiling);
+    speed[0] = std::min(pathSettings.startVel, samples[0].ceiling);
     for (int i = 1; i < count; i++) {
-        double accel = samples[i].accel * torqueFraction(speed[i - 1] / pathSettings.maxVel, pathSettings);
+        double accel = samples[i].accel * torqueFraction(speed[i - 1] / ramsete.maxVel);
         double grown = sqrt(speed[i - 1] * speed[i - 1] + 2.0 * accel * step[i]);
         speed[i] = std::min(samples[i].ceiling, grown);
     }
@@ -268,7 +275,7 @@ Trajectory createTrajectory(const std::vector<BezierSegment>& path, PathSettings
     // Ceiling 3, backward: the same sweep run end to beginning, which turns
     // "how fast can I accelerate away from the end" into "how early must I brake
     // toward it". Every decel ramp in the final profile comes from this pass.
-    double finalSpeed = std::min(pathSettings.endSpeed, samples[count - 1].ceiling);
+    double finalSpeed = std::min(pathSettings.endVel, samples[count - 1].ceiling);
     speed[count - 1]  = std::min(speed[count - 1], finalSpeed);
     for (int i = count - 2; i >= 0; i--) {
         double braked = sqrt(speed[i + 1] * speed[i + 1] + 2.0 * pathSettings.maxDecel * step[i + 1]);

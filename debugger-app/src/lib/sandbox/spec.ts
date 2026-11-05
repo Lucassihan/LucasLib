@@ -9,11 +9,13 @@ export type ArgKind =
   | 'number' // double
   | 'int' // int (direction)
   | 'bool'
-  | 'lateralEc' // LateralExitConditions {...}
-  | 'turnEc' // TurnExitConditions {...}
+  | 'lateralEc' // LateralExitCondition {...}
+  | 'turnEc' // TurnExitCondition {...}
   | 'blend' // BlendSettings {...}
   | 'boomParams' // BoomParams variable (or inline {...})
   | 'bezierPath' // std::vector<BezierSegment> variable
+  | 'pathSettings' // PathSettings {...} (or a PathSettings variable)
+  | 'trajectory' // a baked Trajectory: createTrajectory(...) or a Trajectory variable
   | 'headingDefault'; // double heading with `chassis.h` default sentinel
 
 export interface ParamSpec {
@@ -28,6 +30,8 @@ export interface FnSpec {
   name: string;
   params: ParamSpec[];
   doc: string;
+  /** returns a value — only valid as an argument or an initializer, never as a statement */
+  exprOnly?: boolean;
 }
 
 export interface StructFieldSpec {
@@ -41,8 +45,8 @@ export interface StructFieldSpec {
 // -1 is the OFF sentinel on every field of both structs. Settle is now speed-based:
 // it needs the chassis to be slowing down AND inside settleWithin AND under the speed
 // threshold `v` — it is no longer a PID-derivative test.
-// v = 2 in/s and 0.35 rad/s mirror exitConditions.h's LateralExitConditions /
-// TurnExitConditions defaults — the old 10/10 values were nowhere near a real
+// v = 2 in/s and 0.35 rad/s mirror exitConditions.h's LateralExitCondition /
+// TurnExitCondition defaults — the old 10/10 values were nowhere near a real
 // stop (10 in/s is ~18% of this drivetrain's 55 in/s top speed; 10 rad/s is
 // 573 deg/s, faster than a turn can ever spin), so the settle gate either
 // exited early (lateral) or never gated at all (turn). See exitConditions.h.
@@ -78,6 +82,18 @@ export const BEZIER_SEG: StructFieldSpec[] = [
   { name: 'maxAccel', kind: 'number', def: -1, doc: 'in/s² budget for this segment · -1 = profile default' }
 ];
 
+// PathSettings (ramsete/util/profile.h) — what one route authors for the bake. -1 falls back to
+// the chassis constant on `ramsete`.
+export const PATH_SETTINGS: StructFieldSpec[] = [
+  { name: 'maxVel', kind: 'number', def: -1, doc: 'this route’s speed ceiling, in/s · -1 = ramsete.maxVel' },
+  { name: 'maxAccel', kind: 'number', def: -1, doc: 'in/s² · -1 = ramsete.maxAccel' },
+  { name: 'maxDecel', kind: 'number', def: -1, doc: 'in/s² · -1 = maxAccel' },
+  { name: 'startVel', kind: 'number', def: 0, doc: 'in/s in the first row (bake a hot entry)' },
+  { name: 'endVel', kind: 'number', def: 0, doc: 'in/s in the last row (bake a hot exit)' },
+  { name: 'dt', kind: 'number', def: -1, doc: 'ms of schedule between rows · -1 = ramsete.sampleRate' },
+  { name: 'holdDistance', kind: 'number', def: 3, doc: 'in of schedule left when the follower parks like moveTo’s close stage · 0 = never · ignored on a hot exit' }
+];
+
 export const BOOM_PARAMS: StructFieldSpec[] = [
   { name: 'x', kind: 'number', def: 0, doc: 'target x, in' },
   { name: 'y', kind: 'number', def: 0, doc: 'target y, in' },
@@ -94,8 +110,8 @@ export const PID_FIELDS: StructFieldSpec[] = [
   { name: 'targetOffset', kind: 'number', def: 0, doc: 'bias the NEXT movement: settle N past the target (drive) / N deg past (turn); auto-zeroed after' },
   { name: 'maxOutput', kind: 'number', def: 12, doc: 'output cap, V' },
   { name: 'minOutput', kind: 'number', def: 0, doc: 'output floor, V · 0 = off' },
-  { name: 'maxAccelRate', kind: 'number', def: 0.6, doc: 'slew up, V/tick · 0 = off' },
-  { name: 'maxDecelRate', kind: 'number', def: 1.2, doc: 'slew down, V/tick · 0 = off' },
+  { name: 'maxAccelRate', kind: 'number', def: 0, doc: 'slew up, V/tick · 0 = off' },
+  { name: 'maxDecelRate', kind: 'number', def: 0, doc: 'slew down, V/tick · 0 = off' },
   { name: 'integralBound', kind: 'number', def: 0, doc: 'error band where I accumulates' },
   { name: 'maxIntegralOutput', kind: 'number', def: 0, doc: 'cap on the I term' }
 ];
@@ -111,7 +127,7 @@ export const TOTAL_FIELDS: StructFieldSpec[] = [
 
 // Docs for bare global assignments.
 export const GLOBAL_ASSIGNS: Record<string, string> = {
-  backward: 'Global drive direction: every point/pose movement (facePoint, swings-to-point, moveTo, boomerangTo) runs backward while true. Starts FALSE; nothing resets it — flip it yourself. Absolute-heading movements (face, swings-to-heading) and driveForward()/driveBackward() ignore it entirely — those two take their direction from which function you call, not from this global.'
+  backward: 'Global drive direction: every point/pose movement (facePoint, swings-to-point, moveTo, boomerangTo, ramsete.moveTo, ramsete.boomerangTo) runs backward while true. Starts FALSE; nothing resets it — flip it yourself. Absolute-heading movements (face, swings-to-heading) and driveForward()/driveBackward() ignore it entirely, and so does ramsete.trajectory — a schedule’s direction is createTrajectory’s own backward argument.'
 };
 
 export const STRUCT_FIELDS: Record<string, StructFieldSpec[]> = {
@@ -119,17 +135,23 @@ export const STRUCT_FIELDS: Record<string, StructFieldSpec[]> = {
   turnEc: TURN_EC,
   blend: BLEND,
   boomParams: BOOM_PARAMS,
-  bezierSeg: BEZIER_SEG
+  bezierSeg: BEZIER_SEG,
+  pathSettings: PATH_SETTINGS
 };
 
 export const STRUCT_NAMES: Record<string, string> = {
-  lateralEc: 'LateralExitConditions',
-  turnEc: 'TurnExitConditions',
+  lateralEc: 'LateralExitCondition',
+  turnEc: 'TurnExitCondition',
   blend: 'BlendSettings',
   boomParams: 'BoomParams',
   bezierSeg: 'BezierSegment',
-  bezierPath: 'std::vector<BezierSegment>'
+  bezierPath: 'std::vector<BezierSegment>',
+  pathSettings: 'PathSettings',
+  trajectory: 'Trajectory'
 };
+
+/** Argument kinds written as a `{…}` initializer. */
+export const BRACE_KINDS = new Set(['lateralEc', 'turnEc', 'blend', 'boomParams', 'pathSettings']);
 
 const ecL: ParamSpec = { name: 'ec', kind: 'lateralEc', def: '{}', doc: 'exit conditions' };
 const ecT: ParamSpec = { name: 'ec', kind: 'turnEc', def: '{}', doc: 'exit conditions' };
@@ -190,8 +212,8 @@ export const FUNCTIONS: FnSpec[] = [
     doc: 'Relative straight drive along a held heading, forward. distance is a POSITIVE magnitude. Ignores the global backward entirely.',
     params: [
       { name: 'distance', kind: 'number', doc: 'inches, positive magnitude' },
-      { name: 'heading', kind: 'headingDefault', def: 'chassis.h', doc: 'held heading (nose, either direction) · default = heading at call' },
       ecL,
+      { name: 'heading', kind: 'headingDefault', def: 'chassis.h', doc: 'held heading (nose, either direction) · default = heading at call' },
       bs
     ]
   },
@@ -200,8 +222,8 @@ export const FUNCTIONS: FnSpec[] = [
     doc: 'Relative straight drive along a held heading, in reverse. distance is a POSITIVE magnitude — driveBackward(12) reverses twelve inches. Ignores the global backward entirely.',
     params: [
       { name: 'distance', kind: 'number', doc: 'inches, positive magnitude' },
-      { name: 'heading', kind: 'headingDefault', def: 'chassis.h', doc: 'held heading (nose, either direction) · default = heading at call' },
       ecL,
+      { name: 'heading', kind: 'headingDefault', def: 'chassis.h', doc: 'held heading (nose, either direction) · default = heading at call' },
       bs
     ]
   },
@@ -261,10 +283,34 @@ export const FUNCTIONS: FnSpec[] = [
   },
   {
     name: 'ramsete.trajectory',
-    doc: 'Bake a spline and follow it with the RAMSETE law; the schedule is the finish line.',
+    doc: 'Follow a baked schedule with the RAMSETE law; the schedule is the finish line. Direction is baked in — this never reads the global backward.',
+    params: [
+      { name: 'trajectory', kind: 'trajectory', doc: 'createTrajectory(path, …) or a Trajectory declared above' },
+      { name: 'ec', kind: 'lateralEc', def: '{}', doc: 'exit conditions — the safety bound on top of the schedule' }
+    ]
+  },
+  {
+    name: 'createTrajectory',
+    doc: 'Bake a spline into a schedule. backward is THIS argument, not the global — it flips every segment. Also takes (path, pathSettings).',
+    exprOnly: true,
     params: [
       { name: 'path', kind: 'bezierPath', doc: 'a std::vector<BezierSegment> declared above' },
-      { name: 'ec', kind: 'lateralEc', def: '{}', doc: 'exit conditions — the safety bound on top of the schedule' }
+      { name: 'backward', kind: 'bool', def: 'false', doc: 'drive the whole path nose-last (XORs each segment’s .reversed)' },
+      { name: 'pathSettings', kind: 'pathSettings', def: '{}', doc: 'route speed ceilings, hot entry/exit, holdDistance' }
+    ]
+  },
+  {
+    name: 'ramsete.boomerangTo',
+    doc: 'One cubic from where the robot stands to a pose, baked and followed like a trajectory. Honors the global backward.',
+    params: [
+      { name: 'x', kind: 'number', doc: 'target x, in' },
+      { name: 'y', kind: 'number', doc: 'target y, in' },
+      { name: 'heading', kind: 'number', doc: 'arrival heading, deg — a field heading, not flipped by backward' },
+      { name: 'handleLength1', kind: 'number', doc: 'start handle along the direction of travel, in — longer leaves wider' },
+      { name: 'handleLength2', kind: 'number', doc: 'end handle behind the target along heading, in — longer arrives straighter' },
+      { name: 'padding', kind: 'number', def: '0', doc: 'end the curve this far short and drive the rest dead straight, in · 0 = plain curve' },
+      { name: 'pathSettings', kind: 'pathSettings', def: '{}', doc: 'route speed ceilings, hot exit, holdDistance' },
+      ecL
     ]
   }
 ];
@@ -286,5 +332,5 @@ export function signatureOf(fn: FnSpec): string {
       return `${type} ${p.name}${p.def !== undefined ? ` = ${p.def}` : ''}`;
     })
     .join(', ');
-  return `${fn.name}(${ps})`;
+  return `${fn.exprOnly ? STRUCT_NAMES.trajectory + ' ' : ''}${fn.name}(${ps})`;
 }

@@ -8,7 +8,7 @@
 // Times are SECONDS — the unit the library's own clock keeps.
 
 import { fitSteady, fitFopdt, gainsFrom, type Pt, type SteadyFit, type FopdtFit, type Gains } from '$lib/velocity/fit';
-import { parseCapture, sweepFrom, settledSpeed, settleDrift, EMPTY_CAPTURE, type Capture } from '$lib/velocity/capture';
+import { parseCapture, sweepFrom, settledSpeed, settleDrift, maxRecordedSpeed, maxRecordedAccel, EMPTY_CAPTURE, type Capture } from '$lib/velocity/capture';
 
 const STORAGE_KEY = 'lucaslib-debugger.velocity';
 
@@ -67,6 +67,8 @@ export interface VelocityFit {
   gains: Gains;
   unit: string;
   instance: string;
+  maxSpeed: number; // highest speed magnitude recorded — a measured free-speed read
+  maxAccel: number; // steepest recorded dv/dt, unit/s²
 }
 
 // memoized — every trial gets its own iterative FOPDT solve, and the textarea
@@ -103,7 +105,9 @@ export function getFit(): VelocityFit {
     picked,
     gains: gainsFrom(steady, picked ? picked.fopdt : fitFopdt([], 0), velocity.lambdaFactor),
     unit,
-    instance: unit.startsWith('deg') ? 'omegaController' : 'velocityController'
+    instance: unit.startsWith('deg') ? 'ωController' : 'vController',
+    maxSpeed: maxRecordedSpeed(capture),
+    maxAccel: maxRecordedAccel(capture)
   };
   cacheKey = key;
   return cacheVal;

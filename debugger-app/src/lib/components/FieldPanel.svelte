@@ -319,12 +319,27 @@
             x={m.targetX}
             y={m.targetY}
             settleR={m.exitDist}
+            offset={m.targetOffset}
             crossD={m.exitPerpLine}
             backward={m.backwards}
             heading={approachHeading(m)}
             onenter={(e) => showTip(m, e)}
             onmove={moveTip}
             onleave={hideTip}
+          />
+        {:else if isTrajectory(m.type) && m.targetOffset !== 0}
+          <!-- no waypoint, and no settle band: until the handoff a trajectory settles
+               on the schedule's last row with the offset left out -->
+          {@const sp = toScreen(m.targetX, m.targetY)}
+          <circle
+            cx={sp.sx}
+            cy={sp.sy}
+            r={Math.abs(m.targetOffset)}
+            fill="none"
+            stroke="var(--settle)"
+            stroke-width="1.2"
+            stroke-dasharray="5 3"
+            vector-effect="non-scaling-stroke"
           />
         {/if}
       {/each}

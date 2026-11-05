@@ -83,3 +83,50 @@ export function sweepFrom(cap: Capture): Pt[] {
     .filter((t) => t.samples.length > 0)
     .map((t) => ({ x: t.volts, y: settledSpeed(t, cap.window) }));
 }
+
+/**
+ * Highest speed magnitude recorded anywhere in the capture. This is a MEASURED
+ * free-speed read — the robot actually reached it — as opposed to the (V−kS)/kV
+ * extrapolation the sweep fit implies. Compare it to ramsete.maxVel.
+ */
+export function maxRecordedSpeed(cap: Capture): number {
+  let best = 0;
+  for (const t of cap.trials)
+    for (const p of t.samples) if (Math.abs(p.y) > best) best = Math.abs(p.y);
+  return best;
+}
+
+/** Steepest slope of a windowed least-squares line over the samples — a smoothed
+ *  dv/dt, so one noisy sample can't spike it. Magnitude, so a backward trial counts. */
+function peakSlope(samples: Pt[]): number {
+  const n = samples.length;
+  if (n < 2) return 0;
+  const win = Math.min(5, Math.max(2, Math.floor(n / 4)));
+  let best = 0;
+  for (let i = 0; i + win <= n; i++) {
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (let j = i; j < i + win; j++) {
+      const p = samples[j];
+      sx += p.x;
+      sy += p.y;
+      sxx += p.x * p.x;
+      sxy += p.x * p.y;
+    }
+    const d = win * sxx - sx * sx;
+    if (Math.abs(d) < 1e-12) continue;
+    const slope = Math.abs((win * sxy - sx * sy) / d);
+    if (slope > best) best = slope;
+  }
+  return best;
+}
+
+/**
+ * Steepest acceleration recorded anywhere in the capture, in unit/s². The peak
+ * lives at the start of the highest-voltage rise, where the motor is nearest
+ * stall. A measured read on ramsete.maxAccel.
+ */
+export function maxRecordedAccel(cap: Capture): number {
+  let best = 0;
+  for (const t of cap.trials) best = Math.max(best, peakSlope(t.samples));
+  return best;
+}

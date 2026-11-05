@@ -45,6 +45,9 @@
     return out;
   });
 
+  // Speeds run to ~90, accels to the hundreds — drop the decimal once it stops carrying information.
+  const fmtStat = (v: number) => (!v ? '—' : v >= 100 ? v.toFixed(0) : v.toFixed(1));
+
   const code = $derived(exportCpp());
   let copied = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -93,6 +96,19 @@
           {t.volts.toFixed(1)}
         </button>
       {/each}
+    </div>
+
+    <div class="peaks">
+      <span class="pk">
+        <span class="pl">v<sub>max</sub></span>
+        <span class="pv" style="color: #22d3ee">{fmtStat(fit.maxSpeed)}</span>
+        <span class="pu">{fit.unit}</span>
+      </span>
+      <span class="pk">
+        <span class="pl">a<sub>max</sub></span>
+        <span class="pv" style="color: #3ec97e">{fmtStat(fit.maxAccel)}</span>
+        <span class="pu">{fit.unit}²</span>
+      </span>
     </div>
 
     <label class="lam">
@@ -239,6 +255,33 @@
   }
   .tv.bad {
     color: #eab308;
+  }
+
+  /* measured peaks — the honest read on ramsete.maxVel / maxAccel */
+  .peaks {
+    display: flex;
+    gap: 16px;
+    margin-left: 6px;
+  }
+  .pk {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  }
+  .pl {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .pv {
+    font-size: 15px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+  }
+  .pu {
+    font-size: 10px;
+    color: var(--text-dim);
   }
 
   .lam {

@@ -106,6 +106,9 @@
       r.push({ k: 'Distance', v: `${m.distance} in` });
       r.push({ k: 'Heading', v: `${m.heading}°` });
     }
+    if (m.targetOffset !== 0) {
+      r.push({ k: 'Target offset', v: `${m.targetOffset > 0 ? '+' : ''}${m.targetOffset} in` });
+    }
     if (t === 'boomerangTo') {
       r.push({ k: 'Heading', v: `${m.targetH}°` });
       r.push({ k: 'Lead', v: `${m.dLead}` });

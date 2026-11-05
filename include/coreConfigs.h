@@ -20,8 +20,8 @@ extern motor fr;
 extern motor mr;
 extern motor br;
 
-extern motor_group leftdrive;
-extern motor_group rightdrive;
+extern motor_group leftDrive;
+extern motor_group rightDrive;
 
 // ---- Heading + tracking sensors ----
 
@@ -30,10 +30,3 @@ extern inertial IMU2;
 
 extern rotation TX;
 extern rotation TY;
-
-// ---- Wall-reading distance sensors ----
-
-extern distance DistSensor1;
-extern distance DistSensor2;
-extern distance DistSensor3;
-extern distance DistSensor4;

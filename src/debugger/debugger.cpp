@@ -1,7 +1,7 @@
 // debugger.cpp — see debugger/debugger.h.
 //
 // Captures movements + a 10ms tick stream into fixed RAM buffers during an
-// auton, then prints a LUCASLIB_TRACE to the console. All hooks are no-ops
+// auton, then writes a LUCASLIB_TRACE to the microSD card. All hooks are no-ops
 // until start() arms capture, so this is free when unused.
 
 #include "debugger/debugger.h"
@@ -28,14 +28,6 @@ static const int MOVE_CAP  = 96;
 static const int WALL_CAP  = 64;
 static const int SCHED_CAP = 2000;   // baked rows, pooled across every trajectory
 
-// Console dump is repeated this many times: the 1st copy is mangled when VEXcode
-// (re)opens the USB port mid-stream; the rest stream clean once it's connected.
-static const int DUMP_REPEATS = 4;
-
-// Per-line console marker. The app keeps only lines that start with it and
-// strips it, so screen noise on the terminal is filtered out on import.
-#define DBG_MARK "~LLT|"
-
 enum Kind { K_TURN, K_STRAIGHT, K_POINT, K_BOOMERANG, K_VOLTAGE };
 
 struct Mv {
@@ -45,6 +37,7 @@ struct Mv {
     float        targetX, targetY, targetH, distance, heading, partiality;
     int          backwards, direction;
     float        dLead, gLead, leadChase, pathHeading, turnDisable, turnPriority;
+    float        targetOffset;   // drivePID.targetOffset as the movement starts; 0 on movements that never read it
     bool         cosineScaling;
     // armed exit conditions (settle is derivative-magnitude based: once inside
     // the exit zone, the move waits until |D term| < settleD before exiting)
@@ -100,7 +93,6 @@ struct Wall {
 
 // ---- State ----
 static bool     capturing = false;
-static bool     muted     = false;
 static int      moveCount = 0;
 static int      tickCount = 0;
 static int      wallCount = 0;
@@ -195,7 +187,7 @@ static Mv& newMove(const char* type, Kind kind) {
 // settleD carries ec.v now — the settle threshold is a chassis SPEED (in/s here),
 // not the PID D term it used to be. The trace column keeps its old name so the
 // debugger app's parser still reads it.
-static void copyLateralEC(Mv& m, const LateralExitConditions& ec) {
+static void copyLateralEC(Mv& m, const LateralExitCondition& ec) {
     m.exTimeout = ec.t;
     m.settleD   = ec.v;
     m.exDist    = ec.settleWithin;  // settle activation radius
@@ -206,7 +198,7 @@ static void copyLateralEC(Mv& m, const LateralExitConditions& ec) {
 }
 
 // Same remap on the turn channel, where settleD is an angular speed (rad/s).
-static void copyTurnEC(Mv& m, const TurnExitConditions& ec) {
+static void copyTurnEC(Mv& m, const TurnExitCondition& ec) {
     m.exTimeout = ec.t;
     m.settleD   = ec.v;
     m.exDist    = ec.settleWithin;  // settle activation zone — DEGREES on a turn
@@ -217,10 +209,27 @@ static void copyTurnEC(Mv& m, const TurnExitConditions& ec) {
     else                 m.exReason = "timeout";
 }
 
+// voldrive returns at once and leaves the motors running, so nothing calls
+// voltageDrive (and nothing ticks) until the next movement starts. This task
+// samples that window instead, which also carries voldrive's endTime forward.
+static int openLoopSampler() {
+    while (true) {
+        if (capturing && curMi >= 0 && moves[curMi].kind == K_VOLTAGE) tick();
+        wait(10, msec);
+    }
+    return 0;
+}
+
 // =========================================================================
 // Lifecycle
 // =========================================================================
 void start(const char* name) {
+    static bool samplerStarted = false;
+    if (!samplerStarted) {
+        task sampler(openLoopSampler);
+        samplerStarted = true;
+    }
+
     moveCount = tickCount = wallCount = schedCount = 0;
     pidSnapCount = 0;
     curMi = -1;
@@ -239,7 +248,7 @@ void start(const char* name) {
 // =========================================================================
 // Movement tags
 // =========================================================================
-void moveTurn(const char* type, double targetHeading, const TurnExitConditions& ec, double partiality) {
+void moveTurn(const char* type, double targetHeading, const TurnExitCondition& ec, double partiality) {
     Mv& m = newMove(type, K_TURN);
     m.targetH     = targetHeading;
     m.heading     = targetHeading;
@@ -248,7 +257,7 @@ void moveTurn(const char* type, double targetHeading, const TurnExitConditions& 
     copyTurnEC(m, ec);
 }
 
-void movePointTurn(const char* type, double tx, double ty, const TurnExitConditions& ec, double partiality) {
+void movePointTurn(const char* type, double tx, double ty, const TurnExitCondition& ec, double partiality) {
     Mv& m = newMove(type, K_TURN);
     m.targetX     = tx;
     m.targetY     = ty;
@@ -257,30 +266,32 @@ void movePointTurn(const char* type, double tx, double ty, const TurnExitConditi
     copyTurnEC(m, ec);
 }
 
-void moveStraight(const char* type, double distance, double heading, const LateralExitConditions& ec, bool backward) {
+void moveStraight(const char* type, double distance, double heading, const LateralExitCondition& ec, bool backward) {
     Mv& m = newMove(type, K_STRAIGHT);
     m.distance    = distance;
     m.heading     = heading;
     m.targetH     = heading;
     m.backwards   = backward ? 1 : 0;
+    m.targetOffset = drivePID.targetOffset;
     m.drivePidPtr = &drivePID;
     m.turnPidPtr  = &headingPID;
     copyLateralEC(m, ec);
 }
 
-void movePoint(const char* type, double tx, double ty, const LateralExitConditions& ec, bool backward,
+void movePoint(const char* type, double tx, double ty, const LateralExitCondition& ec, bool backward,
                bool cosineScaling) {
     Mv& m = newMove(type, K_POINT);
     m.targetX     = tx;
     m.targetY     = ty;
     m.backwards   = backward ? 1 : 0;
     m.cosineScaling = cosineScaling;
+    m.targetOffset = drivePID.targetOffset;
     m.drivePidPtr = &drivePID;
     m.turnPidPtr  = &headingPID;
     copyLateralEC(m, ec);
 }
 
-void moveBoomerang(const BoomParams& bp, const LateralExitConditions& ec) {
+void moveBoomerang(const BoomParams& bp, const LateralExitCondition& ec) {
     Mv& m = newMove("boomerangTo", K_BOOMERANG);
     m.targetX     = bp.x;
     m.targetY     = bp.y;
@@ -358,6 +369,8 @@ void tick() {
     t.le = lateralError;  t.he = headingError;
     t.dp = drivePow;  t.hp = headingPow;  t.tp = turnPow;  t.sp = swingPow;
     t.driveO = driveOut;  t.turnO = turnOut;  t.lo = leftOut;  t.ro = rightOut;
+    // voldrive never writes leftOut/rightOut; they still hold the last movement's command
+    if (m.kind == K_VOLTAGE) { t.lo = m.leftVolts;  t.ro = m.rightVolts; }
     t.yi = chassis.yInchesTracked;  t.xi = chassis.xInchesTracked;
     t.arcRadius = chassis.travelArcRadius();
 
@@ -399,7 +412,7 @@ void tick() {
     t.clockRate = pending.clockRate;
 
     // What the velocity layer is actually being asked to realize. ω is stored in
-    // deg/s, the unit omegaController is scaled to and the tuner logs.
+    // deg/s, the unit ωController is scaled to and the tuner logs.
     t.v = (float) chassis.v;
     t.w = (float) TO_DEG(chassis.ω);
 
@@ -484,30 +497,14 @@ void readWall(int wall, int sensor) {
     w.postX = chassis.x;  w.postY = chassis.y;  w.postH = chassis.h;      // corrected pose (exact, post-setPos)
 }
 
-bool screensMuted() { return muted; }
-
 // =========================================================================
 // Dump
 // =========================================================================
-// When outFile is set, lines go to the SD card (bare, fast). Otherwise they go
-// to the console with the marker prefix AND a throttle: the V5 serial TX buffer
-// is small and silently DROPS bytes if you printf a whole trace flat-out, so we
-// pause periodically to let it drain.
+// Every line goes to the SD file stop() opened.
 static FILE* outFile = nullptr;
 
 static void emit(const char* s) {
-    if (outFile) {
-        fprintf(outFile, "%s\n", s);
-        return;
-    }
-    // Console: wait until the serial FIFO (channel 1) has room for the WHOLE
-    // line, THEN write it in one shot — so a line is never split or partially
-    // dropped. The FIFO only frees as the host reads, so this also self-paces to
-    // the host's real read rate (no brain-side overflow).
-    char buf[700];
-    int len = snprintf(buf, sizeof(buf), DBG_MARK "%s\n", s);
-    while (vexSerialWriteFree(1) < len + 16) vex::this_thread::sleep_for(1);
-    vexSerialWriteBuffer(1, (uint8_t*) buf, len);
+    if (outFile) fprintf(outFile, "%s\n", s);
 }
 
 static void emitf(const char* fmt, ...) {
@@ -536,7 +533,7 @@ static void dumpTrace() {
     emitf("#start_pose=%g,%g,%g", startPoseX, startPoseY, startPoseH);
     emitf("#battery_pct=%g", batteryPct);
     emitf("#battery_volts=%g", batteryVolts);
-    emitf("#trackwidth=%g", chassis.getTrackwidth());
+    emitf("#trackwidth=%g", odometryConfig.trackwidth);
     emitf("#headingDisableDist=%g", turnDisableLength);
     emitf("#kLat=%g", ramsete.kLat);
     emitf("#gov_total_min=%g", totalOutput.minOutput);
@@ -557,15 +554,15 @@ static void dumpTrace() {
     emit("index,type,targetX,targetY,targetH,distance,backwards,direction,partiality,dLead,n,heading,"
          "cosineScaling,turnPriority,exitTimeout,settleD,exitDist,exitPerpLine,exitAng,exitReason,"
          "startTime,endTime,driveKp,driveKi,driveKd,turnKp,turnKi,turnKd,gLead,leadChasePowerLimit,"
-         "pathHeading,turnDisableLength,leftVolts,rightVolts");
+         "pathHeading,turnDisableLength,leftVolts,rightVolts,targetOffset");
     for (int i = 0; i < moveCount; i++) {
         Mv& m = moves[i];
-        emitf("%d,%s,%g,%g,%g,%g,%d,%d,%g,%g,0,%g,%d,%g,%g,%g,%g,%g,%g,%s,%u,%u,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g",
+        emitf("%d,%s,%g,%g,%g,%g,%d,%d,%g,%g,0,%g,%d,%g,%g,%g,%g,%g,%g,%s,%u,%u,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g",
             m.index, m.type, m.targetX, m.targetY, m.targetH, m.distance, m.backwards, m.direction,
             m.partiality, m.dLead, m.heading, m.cosineScaling ? 1 : 0, m.turnPriority,
             m.exTimeout, m.settleD, m.exDist, m.exPerp, m.exAng, m.exReason, m.startTime, m.endTime,
             m.dKp, m.dKi, m.dKd, m.tKp, m.tKi, m.tKd, m.gLead, m.leadChase, m.pathHeading,
-            m.turnDisable, m.leftVolts, m.rightVolts);
+            m.turnDisable, m.leftVolts, m.rightVolts, m.targetOffset);
     }
 
     // The plan, per trajectory movement: every baked row, in order. Rows are
@@ -607,41 +604,6 @@ static void dumpTrace() {
     emit("#END");
 }
 
-// Console dump, fired automatically once minSecondsSinceStart have elapsed since
-// start(). VEXcode opens its terminal a beat AFTER the program starts, so a dump
-// that fires immediately streams the start out before the terminal is connected
-// (header/early ticks get lost). Holding off a few seconds guarantees it's up —
-// no controller/screen input needed (the field disables the controller in auton).
-// Pick a value that lands after your auton finishes but before the period ends.
-// Then every line is written to the serial FIFO with retry-on-full so nothing
-// drops; each carries the marker prefix.
-static void stopToConsole(double minSecondsSinceStart = 3.0) {
-    if (!capturing) return;
-    capturing = false;
-
-    uint32_t target = startMs + (uint32_t)(minSecondsSinceStart * 1000.0);
-    while (nowMs() < target) vex::this_thread::sleep_for(20);
-
-    muted = true;  // clean console + a steady brain status while dumping
-    vex::this_thread::sleep_for(120);
-    Brain.Screen.clearScreen();
-    Brain.Screen.printAt(10, 30, "Exporting trace (hold ~10s)...");
-
-    outFile = nullptr;
-    // Dump several times. The 1st copy blocks until VEXcode (re)opens the USB
-    // port, and the brain flushes the buffered start on connect, so that copy is
-    // partial. Once the port is open the link is stable, so the later copies
-    // stream complete — and the app imports only the LAST complete one.
-    for (int i = 0; i < DUMP_REPEATS; i++) {
-        dumpTrace();
-        fflush(stdout);
-        vex::this_thread::sleep_for(400);
-    }
-
-    Brain.Screen.printAt(10, 60, "Done. Select all + import.");
-    muted = false;
-}
-
 // The only way out. The file is named for whatever start() was given, with a
 // number appended if that name is taken, so a rerun never clobbers the trace
 // you just collected.
@@ -669,11 +631,8 @@ void stop() {
 
     FILE* f = fopen(filename, "w");
     if (!f) {
-        // no card / open failed — fall back to the console dump so data isn't lost
         Brain.Screen.clearScreen();
-        Brain.Screen.printAt(10, 30, "No SD card - dumping to console");
-        capturing = true;  // re-arm so the console path runs
-        stopToConsole();
+        Brain.Screen.printAt(10, 120, "No SD card - trace lost");
         return;
     }
     outFile = f;
@@ -682,8 +641,8 @@ void stop() {
     outFile = nullptr;
 
     Brain.Screen.clearScreen();
-    Brain.Screen.printAt(10, 30, false, "Saved %s", filename);
-    Brain.Screen.printAt(10, 60, false, "%d ticks / %d movements", tickCount, moveCount);
+    Brain.Screen.printAt(10, 120, false, "Saved %s", filename);
+    Brain.Screen.printAt(10, 150, false, "%d ticks / %d movements", tickCount, moveCount);
 }
 
 } // namespace debugger

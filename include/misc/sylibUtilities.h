@@ -42,6 +42,3 @@ double encoderVelocity(double position, uint32_t deviceTimestamp, double fullSca
 // The same speed with no filtering on it at all — counts over the interval they were counted in.
 // What a trace should carry if the question is how noisy the measurement itself is.
 double rawEncoderVelocity();
-
-// Drops the filter history and re-seeds on the next sample.
-void clearEncoderVelocity();

@@ -1,54 +1,47 @@
-// config.cpp — the numbers, and the velocity controllers they drive.
-
 #include "ramsete/config.h"
 #include "movement/odometry.h"
 #include "misc/util.h"
 
 Ramsete ramsete;
 
-VelocityController velocityController;
-VelocityController omegaController;
+VelocityController vController;
+VelocityController ωController;
 
 void setRamseteSettings() {
-    //chassis specs
-    ramsete.trackwidth = 12.0;    // in, wheel to wheel
-    ramsete.maxVel     = 75.0;    // in/s, free speed on a straight
-    ramsete.maxAccel   = 120.0;    // in/s²
-    ramsete.sampleRate = 2.0;    // ms between baked rows; match the control loop
+    //chassis
+    ramsete.trackwidth = odometryConfig.trackwidth;   // in, wheel to wheel
+
+    //trajectory settings
+    ramsete.maxVel     = 68.8;    // in/s, free speed on a straight
+    ramsete.maxAccel   = 526;    // in/s²
+    ramsete.sampleRate = 10.0;    // ms between baked rows; match the control loop
+
+    //profile ceilings
+    ramsete.velMargin   = 0.8;
+    ramsete.torqueSlope = 0.8;
+    ramsete.torqueFloor = 0.15;
 
     //ramsete law
-    // ramsete.b          = 0.02;    // stiffness, 1/in² (2654E's 45 /m², carried into inches)
-    // ramsete.zeta       = 0.4;     // damping
-    // ramsete.vMinGain   = 4.0;     // in/s floor inside k
     ramsete.b          = 0.02;    // stiffness, 1/in² (2654E's 45 /m², carried into inches)
     ramsete.zeta       = 0.4;     // damping
     ramsete.vMinGain   = 4.0;     // in/s floor inside k
 
-    //measurement smoothing -- chassis.ω, read back by the turn channel
-    ramsete.smoothω          = false;
-    ramsete.smoothedωSamples = 2;
-
     //adaptive clock strength
-    ramsete.clockCoupling = 8;
+    ramsete.clockCoupling = 50;
 
-    //output slew -- caps the commanded v/ω after the law, 0 = uncapped
-    ramsete.vMaxAccelRate = 0;      // in/s²
-    ramsete.vMaxDecelRate = 0;      // in/s²
-    ramsete.ωMaxAccelRate = 0;      // deg/s²
-    ramsete.ωMaxDecelRate = 0;      // deg/s²
+    //ms of schedule left before the settle / line-cross exits are armed
+    ramsete.exitWindow = 1500;
 
     //for moveTo
     ramsete.kLat         = 0.15;   // 1/in
 }
 
 void initializeVelocityControllerConstants() {
-    velocityController.setSource(&chassis.v);
-    // velocityController.setConstants(0.1226, 0.0193, 0.4833, 0.2739, 1.914);
-    velocityController.setConstants(0.1226, 0.0193, 0.4833, 0, 0);
-    velocityController.setIntegralSettings(0.5);
+    vController.setSource(&chassis.v);
+    vController.setConstants(0.1538, 0.0379, 0.1268, 0.3005, 1.378);
+    vController.setIntegralSettings(1);
 
-    omegaController.setSource(&chassis.ω, TO_DEG(1));   // chassis.ω is rad/s
-    // omegaController.setConstants(0.0150, 0.00324, 1.105, 0.0389, 0.2541);
-    omegaController.setConstants(0.0150, 0.00324, 1.105, 0, 0);
-    omegaController.setIntegralSettings(0.5);
+    ωController.setSource(&chassis.ω, TO_DEG(1));
+    ωController.setConstants(0.0168, 0.00386, 0.5396, 0.0344, 0.1744);
+    ωController.setIntegralSettings(1);
 }

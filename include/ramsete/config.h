@@ -7,8 +7,8 @@
 // moveTo is the exception: it runs on drivePID and headingPID, so only kLat is set here.
 
 // The velocity layer's two channels: forward speed and turn rate.
-extern VelocityController velocityController;
-extern VelocityController omegaController;
+extern VelocityController vController;
+extern VelocityController ωController;
 
 void setRamseteSettings();                      // the law and the chassis limits
 void initializeVelocityControllerConstants();   // wires each channel to what it measures, and its gains

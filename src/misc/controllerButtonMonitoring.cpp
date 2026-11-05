@@ -46,14 +46,14 @@ void controllerButtonMonitoringFcn() {
 
     //Clamp dt to handle the case where this function wasn't called for a while
     //(e.g. during autonomous). Otherwise the first tick after a gap dumps the whole
-    //elapsed period into HeldFor for whatever happens to be pressed.
+    //elapsed period into heldFor for whatever happens to be pressed.
     if (dt > 50) {
         dt = 50;
     }
 
     //Pass 1: read raw current state for every button.
     for (int i = 0; i < N; i++) {
-        allButtons[i]->Pressing = allButtons[i]->_btn->pressing();
+        allButtons[i]->pressing = allButtons[i]->_btn->pressing();
     }
 
     //Pass 2: per-button derived state.
@@ -62,37 +62,47 @@ void controllerButtonMonitoringFcn() {
         ButtonState& s = *allButtons[i];
 
         //Edges
-        s.NewPress = (s.Pressing && !s._prev);
-        s.JustReleased = (!s.Pressing && s._prev);
+        s.newPress = (s.pressing && !s._prev);
+        s.justReleased = (!s.pressing && s._prev);
 
-        //Tap vs Hold classification + PressTime snapshot — all on the release edge.
-        //Capture BEFORE the HeldFor reset below so we still have the duration.
-        s.WasTapped = false;
-        s.WasHeld = false;
-        if (s.JustReleased) {
-            s.PressTime = s.HeldFor;
-            if (s.HeldFor < s.TapTime) {
-                s.WasTapped = true;
+        //Tap vs Hold classification + pressTime snapshot — all on the release edge.
+        //Capture BEFORE the heldFor reset below so we still have the duration.
+        s.wasTapped = false;
+        s.wasHeld = false;
+        if (s.justReleased) {
+            s.pressTime = s.heldFor;
+            if (s.heldFor < s.tapTime) {
+                s.wasTapped = true;
             } else {
-                s.WasHeld = true;
+                s.wasHeld = true;
             }
         } else {
-            s.PressTime = 0;
+            s.pressTime = 0;
         }
 
-        //HeldFor: accumulate while held, reset on release.
-        if (s.Pressing) {
-            s.HeldFor += dt;
+        //Double tap. The press that fires it can't arm another on its release,
+        //so a triple tap is one doubleTapped plus a fresh first tap.
+        s.doubleTapped = s.newPress && s._canArm && now - s._tapReleasedAt < s.doubleTapTime;
+        if (s.newPress) {
+            s._canArm = !s.doubleTapped;
+        }
+        if (s.wasTapped && s._canArm) {
+            s._tapReleasedAt = now;
+        }
+
+        //heldFor: accumulate while held, reset on release.
+        if (s.pressing) {
+            s.heldFor += dt;
         } else {
-            s.HeldFor = 0;
+            s.heldFor = 0;
         }
 
-        //User-controlled Exhausted flag auto-resets on release.
-        if (s.JustReleased) {
-            s.Exhausted = false;
+        //User-controlled exhausted flag auto-resets on release.
+        if (s.justReleased) {
+            s.exhausted = false;
         }
 
-        if (s.Pressing) {
+        if (s.pressing) {
             anyPressed = true;
         }
     }
@@ -103,7 +113,7 @@ void controllerButtonMonitoringFcn() {
     for (int i = 0; i < N; i++) {
         ButtonState& s = *allButtons[i];
 
-        if (s.NewPress) {
+        if (s.newPress) {
             bool combo = false;
             for (int j = 0; j < N; j++) {
                 if (j == i) {
@@ -118,7 +128,7 @@ void controllerButtonMonitoringFcn() {
             s.pressedSecond = combo;
         }
 
-        if (!s.Pressing) {
+        if (!s.pressing) {
             s.pressedFirst = false;
             s.pressedSecond = false;
         }
@@ -128,7 +138,7 @@ void controllerButtonMonitoringFcn() {
 
     //Pass 4: stash current state for next-cycle edge detection.
     for (int i = 0; i < N; i++) {
-        allButtons[i]->_prev = allButtons[i]->Pressing;
+        allButtons[i]->_prev = allButtons[i]->pressing;
     }
 
     lastTickTime = now;

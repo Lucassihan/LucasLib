@@ -6,7 +6,7 @@
 // before positional call arguments.
 
 import { FN_BY_NAME } from './spec';
-import type { ParseResult } from './parse';
+import type { ParseResult, CreateTrajExpr } from './parse';
 
 export type TokClass =
   | 'comment'
@@ -31,7 +31,7 @@ export interface HSpan {
 const KNOWN_FNS = new Set(
   Object.keys(FN_BY_NAME).map((k) => (k.includes('.') ? k.split('.').pop()! : k))
 );
-const TYPES = new Set(['BoomParams', 'BezierSegment', 'vector', 'std']);
+const TYPES = new Set(['BoomParams', 'BezierSegment', 'vector', 'std', 'Trajectory', 'PathSettings']);
 const BOOLS = new Set(['true', 'false']);
 const CONSTS = new Set(['NAN', 'msec', 'sec', 'seconds', 'chassis', 'drivePID', 'turnPID', 'headingPID', 'totalOutput', 'backward']);
 
@@ -136,10 +136,18 @@ export interface InlayHint {
   text: string; // e.g. 'x' — rendered as 'x:'
 }
 
+/** createTrajectory's own positional arguments (the settings initializer labels itself). */
+function createTrajHints(expr: CreateTrajExpr, hints: InlayHint[]) {
+  if (expr.path) hints.push({ offset: expr.path.start, text: 'path' });
+  if (expr.backward) hints.push({ offset: expr.backward.start, text: 'backward' });
+  if (expr.settings?.kind === 'ident') hints.push({ offset: expr.settings.start, text: 'pathSettings' });
+}
+
 /** Parameter-name hints before each positional call argument. */
 export function inlayHints(parsed: ParseResult): InlayHint[] {
   const hints: InlayHint[] = [];
   for (const s of parsed.stmts) {
+    if (s.kind === 'trajDecl') createTrajHints(s.expr, hints);
     if (s.kind !== 'call') continue;
     const fn = FN_BY_NAME[s.fn];
     if (!fn) continue;
@@ -155,6 +163,10 @@ export function inlayHints(parsed: ParseResult): InlayHint[] {
       if (a.kind === 'num') hints.push({ offset: a.lit.start, text: p.name });
       else if (a.kind === 'bool') hints.push({ offset: a.lit.start, text: p.name });
       else if (a.kind === 'ident') hints.push({ offset: a.start, text: p.name });
+      else if (a.kind === 'createTraj') {
+        hints.push({ offset: a.expr.start, text: p.name });
+        createTrajHints(a.expr, hints);
+      }
     });
   }
   return hints.sort((x, y) => x.offset - y.offset);

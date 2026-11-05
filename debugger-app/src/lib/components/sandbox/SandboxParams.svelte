@@ -207,33 +207,30 @@
   </section>
 
   <section class="panel group">
-    <div class="gtitle">RAMSETE <span class="gsub">trajectory — the law that tracks the baked schedule</span></div>
+    <div class="gtitle">RAMSETE <span class="gsub">ramsete.trajectory · ramsete.boomerangTo · ramsete.moveTo</span></div>
 
     <div class="subhdr">Chassis <span class="mono2">config.cpp — setRamseteSettings()</span></div>
     <SliderRow label="max velocity" min={5} max={150} step={1} unit="in/s" value={sandbox.knobs.rsMaxVel} onchange={(v) => (sandbox.knobs.rsMaxVel = v)} />
     <SliderRow label="max acceleration" min={10} max={300} step={5} unit="in/s²" value={sandbox.knobs.rsMaxAccel} onchange={(v) => (sandbox.knobs.rsMaxAccel = v)} />
-    <div class="kv"><span>Trackwidth</span><span class="mono">{fmt(sandbox.knobs.trackwidth)} in <span class="mono2">— derived, not a knob</span></span></div>
-
-    <div class="subhdr">Profile bake <span class="mono2">PathSettings — util/profile.h</span></div>
     <SliderRow label="velMargin" min={0.1} max={1} step={0.01} decimals={2} value={sandbox.knobs.rsVelMargin} onchange={(v) => (sandbox.knobs.rsVelMargin = v)} />
-    <SliderRow label="dt" min={2} max={40} step={1} unit="ms" value={sandbox.knobs.rsDt} onchange={(v) => (sandbox.knobs.rsDt = v)} />
-    <SliderRow label="endSpeed" min={0} max={90} step={1} unit="in/s" value={sandbox.knobs.rsEndSpeed} onchange={(v) => (sandbox.knobs.rsEndSpeed = v)} />
-    <SliderRow label="finalDistance" min={0} max={24} step={0.5} unit="in" value={sandbox.knobs.rsFinalDistance} onchange={(v) => (sandbox.knobs.rsFinalDistance = v)} />
+    <div class="kv"><span>Trackwidth</span><span class="mono">{fmt(sandbox.knobs.trackwidth)} in <span class="mono2">— derived, not a knob</span></span></div>
     <div class="note">
-      The <span class="mono2">PathSettings</span> a route would author, tuned here instead. Per-segment ceilings live on the
-      segment as <span class="mono2">.maxVel</span> / <span class="mono2">.maxAccel</span>.
+      <span class="mono2">velMargin</span> discounts the chassis's own max velocity, never a route's cap:
+      <span class="mono2">torqueSlope</span> and <span class="mono2">torqueFloor</span> moved onto
+      <span class="mono2">ramsete</span> with it and stay at the library's values.
     </div>
 
     <div class="note">
-      trajectory runs the real RAMSETE law against a perfect actuator, so <span class="mono2">b</span>, <span class="mono2">ζ</span>,
-      <span class="mono2">vMinGain</span> and <span class="mono2">clockCoupling</span> come from the library's own measured constants rather than a
-      knob here.
+      A route's own <span class="mono2">PathSettings</span> (route ceiling, hot entry/exit, <span class="mono2">holdDistance</span>) are written in the
+      code, on <span class="mono2">createTrajectory</span> or <span class="mono2">ramsete.boomerangTo</span>. The law's
+      <span class="mono2">b</span>, <span class="mono2">ζ</span>, <span class="mono2">vMinGain</span>, <span class="mono2">clockCoupling</span> and
+      <span class="mono2">exitWindow</span> are config.cpp's, not knobs: the follower drives a perfect actuator.
     </div>
 
     <div class="subhdr">Point movement <span class="mono2">ramsete.moveTo()</span></div>
     <SliderRow label="kLat" min={0} max={0.2} step={0.002} decimals={3} unit="1/in" value={sandbox.knobs.rsKLat} onchange={(v) => (sandbox.knobs.rsKLat = v)} />
     <SliderRow label="headingDisableDist" min={0} max={12} step={0.25} decimals={2} unit="in" value={sandbox.knobs.rsHeadingDisableDist} onchange={(v) => (sandbox.knobs.rsHeadingDisableDist = v)} />
-    <div class="note">Its own boundary — <span class="mono2">moveTo.cpp</span> hardcodes 0.5", where the classic moveTo and trajectory's chase both hand over at the shared <span class="mono2">turnDisableLength</span> above.</div>
+    <div class="note">Its own boundary — <span class="mono2">moveTo.cpp</span> hardcodes 0.5", where the classic moveTo hands over at the shared <span class="mono2">turnDisableLength</span> above.</div>
     <div class="note">
       <span class="mono2">ramsete.moveTo</span> is the one thing in the module that does not use the velocity layer — it runs on
       <span class="mono2">drivePID</span> and <span class="mono2">headingPID</span> in volts, so <b>kLat is not comparable to the law's b</b>: b
@@ -245,13 +242,13 @@
   <section class="panel group">
     <div class="gtitle">Default exit conditions <span class="gsub">for ec fields you leave out</span></div>
 
-    <div class="subhdr">Lateral <span class="mono2">LateralExitConditions</span></div>
+    <div class="subhdr">Lateral <span class="mono2">LateralExitCondition</span></div>
     <SliderRow label="t" slider={false} min={-1} max={60000} step={50} decimals={0} unit="ms" value={sandbox.knobs.ecLatT} onchange={(v) => (sandbox.knobs.ecLatT = v)} />
     <SliderRow label="v" slider={false} min={-1} max={80} step={0.1} decimals={2} unit="in/s" value={sandbox.knobs.ecLatV} onchange={(v) => (sandbox.knobs.ecLatV = v)} />
     <SliderRow label="d" slider={false} min={-1} max={144} step={0.1} decimals={2} unit="in" value={sandbox.knobs.ecLatD} onchange={(v) => (sandbox.knobs.ecLatD = v)} />
     <SliderRow label="settleWithin" slider={false} min={0} max={144} step={0.1} decimals={2} unit="in" value={sandbox.knobs.ecLatWithin} onchange={(v) => (sandbox.knobs.ecLatWithin = v)} />
 
-    <div class="subhdr">Turn <span class="mono2">TurnExitConditions</span></div>
+    <div class="subhdr">Turn <span class="mono2">TurnExitCondition</span></div>
     <SliderRow label="t" slider={false} min={-1} max={60000} step={50} decimals={0} unit="ms" value={sandbox.knobs.ecTurnT} onchange={(v) => (sandbox.knobs.ecTurnT = v)} />
     <SliderRow label="v" slider={false} min={-1} max={20} step={0.05} decimals={2} unit="rad/s" value={sandbox.knobs.ecTurnV} onchange={(v) => (sandbox.knobs.ecTurnV = v)} />
     <SliderRow label="d" slider={false} min={-1} max={180} step={0.25} decimals={2} unit="°" value={sandbox.knobs.ecTurnD} onchange={(v) => (sandbox.knobs.ecTurnD = v)} />
@@ -259,7 +256,7 @@
     <div class="note">
       <b>-1 turns a field off</b> on both channels; turn <span class="mono2">v</span> is <b>rad/s</b> while
       <span class="mono2">settleWithin</span> is degrees, matching the library's own mismatch (checkTurnExit compares
-      <span class="mono2">chassis.ω</span>, which updateVelocity computes in radians).
+      <span class="mono2">chassis.ω</span>, which updateω computes in radians).
     </div>
   </section>
 

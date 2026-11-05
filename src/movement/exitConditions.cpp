@@ -4,7 +4,7 @@
 
 #include <cmath>
 
-bool checkLateralExit(LateralExitConditions& ec, double startTime,
+bool checkLateralExit(LateralExitCondition& ec, double startTime,
                       bool hasPointTarget) {
 
     double currentTime = Brain.timer(msec);
@@ -20,7 +20,7 @@ bool checkLateralExit(LateralExitConditions& ec, double startTime,
     return false;
 }
 
-bool checkTurnExit(TurnExitConditions& ec, double startTime) {
+bool checkTurnExit(TurnExitCondition& ec, double startTime) {
 
     double currentTime = Brain.timer(msec);
     double ωNow = chassis.ω;

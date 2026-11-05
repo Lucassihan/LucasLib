@@ -25,7 +25,8 @@ struct TurnTuneCfg {
     double kP = 0;
     double kI = 0;
 
-    double testAngle = 90;
+    double   testAngle = 90;
+    TurnType turnType = Spot;
 
     double kDStart = 0;
     double kDMin = 0;
@@ -59,6 +60,27 @@ struct TurnTestResult {
     double cost;
 };
 
+static PID& turnTunePID(TurnType t) {
+    return (t == Spot) ? turnPID : swingPID;
+}
+
+static const char* turnTypeName(TurnType t) {
+    if (t == SwingOnLeft) return "SwingL";
+    if (t == SwingOnRight) return "SwingR";
+    return "Spot";
+}
+
+// Same sign convention as face()/swingOnLeft()/swingOnRight(): positive power turns clockwise.
+static void turnTuneDrive(TurnType t, double pow) {
+    if (t == SwingOnLeft) {
+        voltageDrive(0, -pow, true);
+    } else if (t == SwingOnRight) {
+        voltageDrive(pow, 0, true);
+    } else {
+        voltageDrive(pow, -pow);
+    }
+}
+
 static TurnTestResult runTurnTest(const TurnTuneCfg& cfg, double kD, double targetH) {
     TurnTestResult r;
     r.overshoot = 0;
@@ -68,8 +90,9 @@ static TurnTestResult runTurnTest(const TurnTuneCfg& cfg, double kD, double targ
     r.steadyError = 0;
     r.cost = 0;
 
-    turnPID.clearAllValues();
-    turnPID.tempConstants(cfg.kP, cfg.kI, kD);
+    PID& pid = turnTunePID(cfg.turnType);
+    pid.clearAllValues();
+    pid.tempConstants(cfg.kP, cfg.kI, kD);
 
     double startTime = Brain.timer(msec);
     double elapsed = 0;
@@ -90,8 +113,7 @@ static TurnTestResult runTurnTest(const TurnTuneCfg& cfg, double kD, double targ
         }
 
         double error = chassis.wrappedHeadingError(targetH);
-        double turnPow = turnPID.calculateOutput(error);
-        voltageDrive(turnPow, -turnPow);
+        turnTuneDrive(cfg.turnType, pid.calculateOutput(error));
 
         int s = sign(error);
 
@@ -155,9 +177,10 @@ static TurnTestResult runTurnTest(const TurnTuneCfg& cfg, double kD, double targ
     return r;
 }
 
-static void printTurnTuneStatus(const char* phase, double kP, double kD,
+static void printTurnTuneStatus(const TurnTuneCfg& cfg, const char* phase, double kD,
                                 const TurnTestResult& r, double bestKD, double bestCost) {
-    Brain.Screen.printAt(5, 40,  true, "Turn PID Tuner  [%s]        ", phase);
+    double kP = cfg.kP;
+    Brain.Screen.printAt(5, 40,  true, "%s Tuner  [%s]        ", turnTypeName(cfg.turnType), phase);
     Brain.Screen.printAt(5, 70,  true, "kP %.3f   testing kD %.3f        ", kP, kD);
     Brain.Screen.printAt(5, 100, true, "overshoot    %.2f deg        ", r.overshoot);
     Brain.Screen.printAt(5, 130, true, "oscillations %d              ", r.oscillations);
@@ -179,14 +202,14 @@ static TurnTestResult runTurnTestAt(const TurnTuneCfg& cfg, double kD, const cha
         bestKD = kD;
     }
 
-    printTurnTuneStatus(phase, cfg.kP, kD, r, bestKD, bestCost);
+    printTurnTuneStatus(cfg, phase, kD, r, bestKD, bestCost);
     if (not g_tuneAborted) {
         delay(cfg.settleBetween);
     }
     return r;
 }
 
-void turnTunerAuton(double kP, double startKD) {
+void turnTunerAuton(double kP, double startKD, double degrees, TurnType turnType) {
     printingDistances = false;
     g_tuneAborted = false;
     stopTuning = false;
@@ -195,6 +218,8 @@ void turnTunerAuton(double kP, double startKD) {
 
     TurnTuneCfg cfg;
     cfg.kP = kP;
+    cfg.testAngle = degrees;
+    cfg.turnType = turnType;
     cfg.kDStart = startKD;
 
     double kDStart = cfg.kDStart;
@@ -314,12 +339,13 @@ void turnTunerAuton(double kP, double startKD) {
         Brain.Screen.printAt(5, 70, true, "TUNING COMPLETE");
     }
     Brain.Screen.printAt(5, 110, true, "kP    %.3f", cfg.kP);
-    Brain.Screen.printAt(5, 150, true, "kD    %.3f   <-- use this", bestKD);
+    Brain.Screen.printAt(5, 150, true, "kD    %.3f   <-- use this in %s", bestKD,
+                         (cfg.turnType == Spot) ? "turnPID" : "swingPID");
     Brain.Screen.printAt(5, 190, true, "cost  %.2f", bestCost);
 
     Controller.Screen.clearScreen();
     Controller.Screen.setCursor(1, 1);
-    Controller.Screen.print("kP %.3f", cfg.kP);
+    Controller.Screen.print("%s kP %.3f", turnTypeName(cfg.turnType), cfg.kP);
     Controller.Screen.setCursor(2, 1);
     Controller.Screen.print("best kD %.3f", bestKD);
     Controller.rumble("---");

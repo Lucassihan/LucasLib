@@ -1,6 +1,6 @@
 <script lang="ts">
-  // Left panel — planner knobs, styled like the sandbox param cards.
-  // "Path shape" knobs re-bake the array; "Follow" knobs export into the call.
+  // Left panel — path editing, styled like the sandbox param cards. The bake itself has no
+  // knobs here: a route takes the library's own config.cpp values.
   import SliderRow from '../sandbox/SliderRow.svelte';
   import CoordField from './CoordField.svelte';
   import {
@@ -10,7 +10,7 @@
     getPlan,
     deleteAnchor,
     editAnchor,
-    setParam,
+    routeMaxVel,
     undo,
     redo,
     setSegmentCap,
@@ -32,10 +32,6 @@
     { axis: 'antidiag', label: '⤡', title: 'Reflect across the y = −x diagonal' },
     { axis: 'rotate', label: '180°', title: 'Rotate 180° about the field centre' }
   ];
-
-  function set<K extends keyof typeof pursuit.params>(k: K, v: number) {
-    setParam(k, v);
-  }
 
   const SNAPS = [
     { v: 0, l: 'Off' },
@@ -108,14 +104,6 @@
     <div class="note">Mirror across a field axis for the other alliance — the diagonals cover VEX's diagonally/rotationally symmetric fields. Reverse swaps start ↔ end and flips every tangent.</div>
   </section>
 
-  <section class="panel group">
-    <div class="gtitle">Bake <span class="gsub">PathSettings — profile.h</span></div>
-    <SliderRow label="Max speed" value={pursuit.params.maxVel} min={10} max={90} step={1} unit="in/s" onchange={(v) => set('maxVel', v)} />
-    <SliderRow label="Plan accel" value={pursuit.params.maxAccel} min={10} max={200} step={5} unit="in/s²" onchange={(v) => set('maxAccel', v)} />
-    <SliderRow label="velMargin" value={pursuit.params.velMargin} min={0.1} max={1} step={0.01} decimals={2} onchange={(v) => set('velMargin', v)} />
-    <SliderRow label="Exit speed" value={pursuit.params.endSpeed} min={0} max={90} step={1} unit="in/s" onchange={(v) => set('endSpeed', v)} />
-  </section>
-
   {#if sel && pursuit.selected !== null}
     {@const i = pursuit.selected}
     <section class="panel group">
@@ -135,13 +123,13 @@
         <button
           class="act"
           class:tgl-on={sel.segMaxVel !== undefined}
-          onclick={() => setSegmentCap(i, sel.segMaxVel === undefined ? Math.round(pursuit.params.maxVel / 2) : null)}
+          onclick={() => setSegmentCap(i, sel.segMaxVel === undefined ? Math.round(routeMaxVel / 2) : null)}
           title="Cap BezierSegment.maxVel for the segment leaving this anchor"
         >
           {sel.segMaxVel === undefined ? `Cap segment ${i + 1}` : `Segment ${i + 1} ≤ ${sel.segMaxVel} in/s`}
         </button>
         {#if sel.segMaxVel !== undefined}
-          <SliderRow label=".maxVel" value={sel.segMaxVel} min={0} max={pursuit.params.maxVel} step={1} unit="in/s" onchange={(v) => setSegmentCap(i, v)} />
+          <SliderRow label=".maxVel" value={sel.segMaxVel} min={0} max={Math.round(routeMaxVel)} step={1} unit="in/s" onchange={(v) => setSegmentCap(i, v)} />
         {/if}
         <button
           class="act"

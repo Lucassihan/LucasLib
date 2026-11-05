@@ -12,13 +12,19 @@
     segmentAt,
     editNumber,
     editStructField,
-    editPoint,
-    segsFromPathDecl,
-    pathInsertAt,
-    pathExtendTo,
-    moveAnchor,
+    setCallArg,
+    pathDeclFor,
+    pathAnchors,
+    pathStartInfo,
+    beginPathDrag,
+    dragPath,
+    endPathDrag,
+    pathInsertAnchor,
+    pathAppendAnchor,
     pushUndo
   } from '$lib/stores/sandbox.svelte';
+  import { viewOpts } from '$lib/stores/pursuit.svelte';
+  import { moveAnchor as anchorMove, moveHandle, snapHandle, snapCoord, segControls } from '$lib/trajectory/anchors';
   import { bezierAt } from '$lib/sandbox/ramsete';
   import { toScreen } from '$lib/field/coords';
   import { backdropSrc, fieldImageRect } from '$lib/field/backdrops';
@@ -82,7 +88,9 @@
 
   // --- handle model -----------------------------------------------------------
 
-  type Role = 'target' | 'heading' | 'distance' | 'carrot' | 'glead' | 'startpos' | 'startheading';
+  // bmH1 / bmH2 / bmPad are ramsete.boomerangTo's two handle lengths and its padding.
+  type Role = 'target' | 'heading' | 'distance' | 'carrot' | 'glead' | 'startpos' | 'startheading' | 'bmH1' | 'bmH2' | 'bmPad';
+  const SECONDARY = new Set<Role>(['heading', 'startheading', 'carrot', 'glead', 'bmH1', 'bmH2', 'bmPad']);
   interface Handle {
     stmtIndex: number;
     role: Role;
@@ -161,7 +169,7 @@
             // driveForward(distance, ...) / driveBackward(distance, ...) — distance
             // is a POSITIVE magnitude in both. The handle sits `distance` along the
             // held heading for forward, and `-distance` along it for backward.
-            const hh = num(1) ?? seg.start.h;
+            const hh = num(2) ?? seg.start.h;
             const dirSign = s.fn === 'driveBackward' ? -1 : 1;
             out.push({
               stmtIndex: i,
@@ -173,6 +181,25 @@
               oy: seg.start.y
             });
           }
+          break;
+        }
+        case 'ramsete.boomerangTo': {
+          const g = seg.rsBoom;
+          if (!g) break;
+          const c0 = g.segs[0];
+          out.push({ stmtIndex: i, role: 'target', x: g.target.x, y: g.target.y, color: col });
+          out.push({
+            stmtIndex: i,
+            role: 'heading',
+            x: g.target.x + HEADING_KNOB_R * Math.sin(g.heading * D2R),
+            y: g.target.y + HEADING_KNOB_R * Math.cos(g.heading * D2R),
+            color: col,
+            ox: g.target.x,
+            oy: g.target.y
+          });
+          out.push({ stmtIndex: i, role: 'bmH1', x: c0.b.x, y: c0.b.y, color: col, ox: c0.a.x, oy: c0.a.y });
+          out.push({ stmtIndex: i, role: 'bmH2', x: c0.c.x, y: c0.c.y, color: col, ox: c0.d.x, oy: c0.d.y });
+          if (g.padding > 0) out.push({ stmtIndex: i, role: 'bmPad', x: c0.d.x, y: c0.d.y, color: col, ox: g.target.x, oy: g.target.y });
           break;
         }
         case 'boomerangTo': {
@@ -309,6 +336,9 @@
         const by = init?.fields.y;
         px = bx && typeof bx.value === 'number' ? bx.value : 0;
         py = by && typeof by.value === 'number' ? by.value : 0;
+      } else if (stmt.kind === 'call' && stmt.fn === 'ramsete.boomerangTo' && seg?.rsBoom) {
+        px = seg.rsBoom.target.x;
+        py = seg.rsBoom.target.y;
       } else if (seg) {
         px = seg.end.x;
         py = seg.end.y;
@@ -320,14 +350,39 @@
         const init = boomInitOf(stmt, parsed);
         if (init) editStructField(init, 'heading', h, 0);
       } else if (stmt.kind === 'call') {
-        const a = stmt.fn === 'chassis.setPos' ? stmt.args[2] : stmt.args[0];
+        const a = stmt.fn === 'chassis.setPos' || stmt.fn === 'ramsete.boomerangTo' ? stmt.args[2] : stmt.args[0];
         if (a?.kind === 'num') editNumber(a.lit, h, 0);
       }
       return;
     }
 
+    // ramsete.boomerangTo's lengths: each knob slides along its own line, and the text keeps the
+    // length (the start handle along the direction of travel, the end handle and padding back
+    // from the target along the arrival heading).
+    if ((role === 'bmH1' || role === 'bmH2' || role === 'bmPad') && stmt.kind === 'call' && seg?.rsBoom) {
+      const g = seg.rsBoom;
+      let ox: number;
+      let oy: number;
+      let ux: number;
+      let uy: number;
+      if (role === 'bmH1') {
+        ox = g.segs[0].a.x;
+        oy = g.segs[0].a.y;
+        ux = Math.sin(g.startHeading * D2R);
+        uy = Math.cos(g.startHeading * D2R);
+      } else {
+        ox = role === 'bmH2' ? g.segs[0].d.x : g.target.x;
+        oy = role === 'bmH2' ? g.segs[0].d.y : g.target.y;
+        ux = -Math.sin(g.heading * D2R);
+        uy = -Math.cos(g.heading * D2R);
+      }
+      const len = Math.max(0, round((f.x - ox) * ux + (f.y - oy) * uy, 0.5));
+      setCallArg(stmt, role === 'bmH1' ? 3 : role === 'bmH2' ? 4 : 5, len);
+      return;
+    }
+
     if (role === 'distance' && stmt.kind === 'call' && seg) {
-      const hh = stmt.args[1]?.kind === 'num' ? stmt.args[1].lit.value : seg.start.h;
+      const hh = stmt.args[2]?.kind === 'num' ? stmt.args[2].lit.value : seg.start.h;
       const ux = Math.sin(hh * D2R);
       const uy = Math.cos(hh * D2R);
       const proj = (f.x - seg.start.x) * ux + (f.y - seg.start.y) * uy;
@@ -524,6 +579,7 @@
   function onPointerUpTop() {
     if (pathDrag) {
       pathDrag = null;
+      endPathDrag();
       return;
     }
     if (drag) {
@@ -531,21 +587,10 @@
       return;
     }
     if (pan) {
-      // A click on open field used to deselect here. It no longer does: the CARET
-      // owns the selection now, so clearing it behind the caret's back left the
-      // left column showing the wrong thing while the cursor still sat on the
-      // movement, and it ate the first click of a double-click-to-extend before
-      // ondblclick could read the active path. Move the caret to change what is
-      // selected.
-      //
-      // selectedSeg is a much narrower piece of state (which control point the
-      // path panel's Insert midpoint / Delete anchor buttons target) — reaching
-      // this branch at all means the pointerdown didn't land on an anchor/handle
-      // (those stopPropagation before onSvgPointerDown ever starts a pan), so a
-      // plain click on open field is unambiguously "off" any control point. The
-      // store's own selected-changed effect can't catch this — sandbox.selected
-      // never changes here — so clear it directly.
-      sandbox.selectedSeg = null;
+      // A click on open field does not change the selected STATEMENT — the caret owns that, and
+      // clearing it here would also eat the first click of a double-click-to-extend. It does drop
+      // the selected anchor, as a background click does in the generator.
+      if (!pan.moved) sandbox.selectedAnchor = null;
       pan = null;
     }
   }
@@ -554,101 +599,117 @@
     drag = null;
   }
 
-  // --- BezierSegment path editing -----------------------------------------------
-  // Active when the selected statement is either the trajectory call
-  // (resolve its path argument) or the std::vector<BezierSegment> declaration
-  // itself (the caret can land there directly while typing).
+  // --- path editing: the Trajectory Generator's spline editor ---------------------
+  // Active when the selected statement is a path declaration, a ramsete.trajectory call, or the
+  // Trajectory it bakes. The path is shown and edited as the generator's anchors — one tangent bar
+  // through each anchor, the same snapping, the same double-click gestures — and every edit runs
+  // the generator's own function from $lib/trajectory/anchors (see the store's editPath).
   interface EditPath {
     pathName: string;
     decl: PathDeclStmt;
   }
   const activePath = $derived.by((): EditPath | null => {
-    const { parsed } = route;
-    const idx = sandbox.selected;
-    if (idx === null) return null;
-    const s = parsed.stmts[idx];
-    if (!s) return null;
-    if (s.kind === 'pathDecl') return { pathName: s.name, decl: s };
-    if (s.kind === 'call' && s.fn === 'ramsete.trajectory') {
-      const a0 = s.args[0];
-      if (a0?.kind === 'ident') {
-        const decl = parsed.paths[a0.name];
-        if (decl) return { pathName: a0.name, decl };
-      }
-    }
-    return null;
+    const decl = pathDeclFor(route.parsed, sandbox.selected);
+    return decl ? { pathName: decl.name, decl } : null;
   });
 
-  // While a trajectory (its trajectory call, or the path declaration
-  // itself) is the active statement, the field shows ONLY that trajectory:
-  // every other movement's polyline/waypoints/turns/boomerang geometry/tip
-  // handles disappear so the spline being edited isn't competing with the
-  // rest of the route. The robot and the field backdrop are unaffected.
+  // While a path is being edited the field shows ONLY its trajectory: every other movement's
+  // polyline/waypoints/turns/boomerang geometry/tip handles disappear so the spline being edited
+  // isn't competing with the rest of the route.
   const editingTraj = $derived(activePath !== null);
   function trajVisible(seg: SimSegment): boolean {
     return !editingTraj || (seg.fn === 'ramsete.trajectory' && seg.traj?.pathName === activePath!.pathName);
   }
 
-  // One draggable control point: 'a'/'d' are the segment's endpoints (shared
-  // with the neighboring segment at a joint), 'b'/'c' are its handles.
-  interface PathPoint {
-    segIndex: number;
-    key: 'a' | 'b' | 'c' | 'd';
-    x: number;
-    y: number;
-  }
-  const pathPoints = $derived.by((): PathPoint[] => {
-    if (!activePath) return [];
-    const out: PathPoint[] = [];
-    activePath.decl.segs.forEach((seg, segIndex) => {
-      (['a', 'b', 'c', 'd'] as const).forEach((key) => {
-        const pt = seg.points[key];
-        if (pt) out.push({ segIndex, key, x: pt.x.value, y: pt.y.value });
-      });
-    });
-    return out;
+  const pathAnchorList = $derived(activePath ? pathAnchors(activePath.decl) : []);
+
+  // tangent handles for EVERY anchor — collinear, so one straight bar through the anchor
+  const handleBars = $derived(
+    pathAnchorList.map((a, i) => {
+      const d = { x: Math.sin(a.ang * D2R), y: Math.cos(a.ang * D2R) };
+      const out = i < pathAnchorList.length - 1 ? { x: a.x + d.x * a.out, y: a.y + d.y * a.out } : null;
+      const inn = i > 0 ? { x: a.x - d.x * a.in, y: a.y - d.y * a.in } : null;
+      return { i, a, out, inn };
+    })
+  );
+
+  // The robot as this path starts — the generator draws its start pose as the robot; here the
+  // robot is wherever the route has left it, so it is drawn as a ghost beside the first anchor.
+  const startGhost = $derived(activePath && !sandbox.playing ? pathStartInfo(activePath.pathName) : null);
+
+  // optional snap grid, the generator's (shared viewOpts.snap)
+  const gridLines = $derived.by(() => {
+    const g = viewOpts.snap;
+    if (!activePath || !g) return [] as { x1: number; y1: number; x2: number; y2: number }[];
+    const half = SIZE / 2;
+    const lines: { x1: number; y1: number; x2: number; y2: number }[] = [];
+    for (let x = -half; x <= half + 1e-6; x += g) {
+      const a = toScreen(x, -half);
+      const b = toScreen(x, half);
+      lines.push({ x1: a.sx, y1: a.sy, x2: b.sx, y2: b.sy });
+    }
+    for (let y = -half; y <= half + 1e-6; y += g) {
+      const a = toScreen(-half, y);
+      const b = toScreen(half, y);
+      lines.push({ x1: a.sx, y1: a.sy, x2: b.sx, y2: b.sy });
+    }
+    return lines;
   });
 
-  // Dashed stems from each endpoint to its own handle (a→b, d→c) — the same
-  // shape as the boomerang's carrot/gLead connectors, one per segment.
-  interface PathStem {
-    segIndex: number;
-    ax: number;
-    ay: number;
-    hx: number;
-    hy: number;
-  }
-  const pathStems = $derived.by((): PathStem[] => {
-    if (!activePath) return [];
-    const out: PathStem[] = [];
-    activePath.decl.segs.forEach((seg, segIndex) => {
-      const a = seg.points.a;
-      const b = seg.points.b;
-      const c = seg.points.c;
-      const d = seg.points.d;
-      if (a && b) out.push({ segIndex, ax: a.x.value, ay: a.y.value, hx: b.x.value, hy: b.y.value });
-      if (d && c) out.push({ segIndex: segIndex + 0.5, ax: d.x.value, ay: d.y.value, hx: c.x.value, hy: c.y.value });
-    });
-    return out;
-  });
+  type PathDrag = { name: string; kind: 'anchor'; i: number } | { name: string; kind: 'handle'; i: number; side: 'out' | 'in' };
+  let pathDrag: PathDrag | null = $state(null);
 
-  let pathDrag: { segIndex: number; key: 'a' | 'b' | 'c' | 'd' } | null = $state(null);
-
-  function startPathDrag(e: PointerEvent, segIndex: number, key: 'a' | 'b' | 'c' | 'd') {
+  function startPathDrag(e: PointerEvent, d: PathDrag) {
     e.stopPropagation();
     e.preventDefault();
     sandbox.playing = false;
-    sandbox.selectedSeg = segIndex; // targets the path panel's Insert midpoint / Delete anchor
-    // clicking an ENDPOINT (not a handle) also selects it as an anchor — feeds
-    // the selected-anchor widget in SandboxPathPanel.
-    if (key === 'a' || key === 'd') sandbox.selectedAnchor = key === 'a' ? segIndex : segIndex + 1;
-    pathDrag = { segIndex, key };
-    dragDirty = false;
+    sandbox.selectedAnchor = d.i;
+    // ⌫ and the arrow keys act on the selected anchor, so the code editor must not keep focus
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    beginPathDrag(d.name);
+    pathDrag = d;
   }
 
-  /** Double-click the curve to insert an anchor at the nearest point — dense-
-   *  samples every segment's raw control points (no baked profile involved)
-   *  and de-Casteljau-splits whichever one the click landed closest to. */
+  function onPathDragMove(e: PointerEvent) {
+    if (!pathDrag) return;
+    const f = toFieldCoords(e);
+    if (!f) return;
+    const d = pathDrag;
+    if (d.kind === 'anchor') {
+      let x = f.x;
+      let y = f.y;
+      if (viewOpts.snap > 0 && !e.altKey) {
+        x = snapCoord(x, viewOpts.snap);
+        y = snapCoord(y, viewOpts.snap);
+      }
+      dragPath(d.name, (a) => anchorMove(a, d.i, x, y));
+    } else {
+      dragPath(d.name, (a) => {
+        const p = snapHandle(a[d.i], f, viewOpts.angleSnap, { shift: e.shiftKey, alt: e.altKey });
+        moveHandle(a, d.i, d.side, p.x, p.y);
+      });
+    }
+  }
+
+  // live readout of whatever is being dragged (the generator's floating chip)
+  const dragInfo = $derived.by(() => {
+    if (!pathDrag) return null;
+    const a = pathAnchorList[pathDrag.i];
+    if (!a) return null;
+    if (pathDrag.kind === 'anchor')
+      return [
+        ['X', a.x.toFixed(1)],
+        ['Y', a.y.toFixed(1)],
+        ['DIR', Math.round(a.ang) + '°']
+      ];
+    return [
+      ['LEN', (pathDrag.side === 'out' ? a.out : a.in).toFixed(1) + '"'],
+      ['ANG', Math.round(a.ang) + '°']
+    ];
+  });
+
+  /** Double-click ON the curve inserts an anchor there (shape-preserving split); anywhere else
+   *  appends one to the end of the path — the generator's two gestures. */
   function onFieldDblClick(e: MouseEvent) {
     if (!activePath || !svgEl) return;
     const m = svgEl.getScreenCTM();
@@ -656,101 +717,25 @@
     const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(m.inverse());
     const fx = p.x - SIZE / 2;
     const fy = SIZE / 2 - p.y;
-    const segs = segsFromPathDecl(activePath.decl);
-    const SAMPLES = 40;
+    const SAMPLES = 60;
     let bestSeg = -1;
     let bestT = 0.5;
     let bestD = Infinity;
-    segs.forEach((seg, si) => {
+    for (let si = 0; si < pathAnchorList.length - 1; si++) {
+      const [a, b, c, d] = segControls(pathAnchorList[si], pathAnchorList[si + 1]);
       for (let k = 0; k <= SAMPLES; k++) {
         const t = k / SAMPLES;
-        const pt = bezierAt(seg, t);
-        const d = Math.hypot(pt.x - fx, pt.y - fy);
-        if (d < bestD) {
-          bestD = d;
+        const pt = bezierAt({ a, b, c, d }, t);
+        const dd = Math.hypot(pt.x - fx, pt.y - fy);
+        if (dd < bestD) {
+          bestD = dd;
           bestSeg = si;
           bestT = t;
         }
       }
-    });
-    if (bestSeg >= 0 && bestD < 4 / zoom + 2) {
-      pathInsertAt(activePath.decl, bestSeg, bestT);
-    } else {
-      // Away from the curve: extend the path out to the point instead. Both
-      // gestures are a double-click; which one you get depends only on whether
-      // you hit the line, the same as the Trajectory Generator.
-      pathExtendTo(activePath.decl, fx, fy);
     }
-  }
-
-  /** re-read the active path after each write — earlier writes can shift later char ranges */
-  function freshPathDecl(): PathDeclStmt | undefined {
-    const idx = sandbox.selected;
-    if (idx === null) return undefined;
-    const r = getRoute();
-    const s = r.parsed.stmts[idx];
-    if (s?.kind === 'pathDecl') return s;
-    if (s?.kind === 'call' && s.fn === 'ramsete.trajectory') {
-      const a0 = s.args[0];
-      if (a0?.kind === 'ident') return r.parsed.paths[a0.name];
-    }
-    return undefined;
-  }
-
-  function onPathDragMove(e: PointerEvent) {
-    if (!pathDrag) return;
-    const f = toFieldCoords(e);
-    if (!f) return;
-    // Same one-push-per-gesture rule as onDragMove above — covers both the
-    // 'a'/'d' anchor case (moveAnchor) and the 'b'/'c' handle case (editPoint
-    // directly), whichever this drag turns out to be.
-    if (!dragDirty) {
-      pushUndo();
-      dragDirty = true;
-    }
-    const nx = round(f.x, 0.1);
-    const ny = round(f.y, 0.1);
-    const { segIndex, key } = pathDrag;
-
-    if (key === 'a' || key === 'd') {
-      // The joint-translation logic (move both coincident points, slide both
-      // adjacent handles with them) now lives in the store as moveAnchor —
-      // shared with the selected-anchor widget's X/Y tiles instead of kept
-      // as a second copy here.
-      if (!activePath) return;
-      const anchorIndex = key === 'a' ? segIndex : segIndex + 1;
-      moveAnchor(activePath.pathName, anchorIndex, nx, ny);
-      return;
-    }
-
-    // a handle ('b' or 'c'): move it freely; if its endpoint is a joint, mirror
-    // the new direction through that endpoint into the partner handle on the
-    // other side. Collinear handles are what keeps the heading continuous
-    // across a joint (bezierUtils.h) — a handle-based spline is only C1, so
-    // this is the only thing enforcing it. The partner keeps its own length.
-    const decl0 = freshPathDecl();
-    const seg0 = decl0?.segs[segIndex];
-    const anchorKey: 'a' | 'd' = key === 'b' ? 'a' : 'd';
-    const anchor = seg0?.points[anchorKey];
-    if (!anchor) return;
-    editPoint(seg0!.points[key]!, nx, ny);
-
-    const partnerIndex = anchorKey === 'a' ? segIndex - 1 : segIndex + 1;
-    if (partnerIndex < 0 || partnerIndex >= (decl0?.segs.length ?? 0)) return; // not a joint — nothing to mirror
-
-    const decl1 = freshPathDecl();
-    const jointPt = decl1?.segs[segIndex]?.points[anchorKey];
-    const partnerKey: 'b' | 'c' = anchorKey === 'a' ? 'c' : 'b';
-    const partnerHandle = decl1?.segs[partnerIndex]?.points[partnerKey];
-    if (!jointPt || !partnerHandle) return;
-    const ax = jointPt.x.value;
-    const ay = jointPt.y.value;
-    const plen = Math.hypot(partnerHandle.x.value - ax, partnerHandle.y.value - ay);
-    const dlen = Math.hypot(nx - ax, ny - ay);
-    if (dlen < 1e-6) return;
-    const mx = ax - ((nx - ax) / dlen) * plen;
-    const my = ay - ((ny - ay) / dlen) * plen;
-    editPoint(partnerHandle, round(mx, 0.1), round(my, 0.1));
+    if (bestSeg >= 0 && bestD < 4 / zoom + 2) pathInsertAnchor(activePath.pathName, bestSeg, bestT);
+    else pathAppendAnchor(activePath.pathName, fx, fy);
   }
 
   // --- rendering helpers ----------------------------------------------------------
@@ -823,6 +808,7 @@
     x: number;
     y: number;
     settleR: number; // settle activation circle
+    offset: number; // drivePID.targetOffset — moveTo only, the one waypoint movement that reads it
     crossD: number; // ec.d — ⊥ trip line, slid this far back toward us (-1 = cross off)
     backward: boolean; // reverse move — the line slides the other way
     heading: number; // approach heading for the ⊥ line
@@ -846,13 +832,19 @@
         x = seg.boom.target.x;
         y = seg.boom.target.y;
         ecArg = s.args[1];
+      } else if (s.fn === 'ramsete.boomerangTo' && seg.rsBoom) {
+        x = seg.rsBoom.target.x;
+        y = seg.rsBoom.target.y;
+        ecArg = s.args[7];
       } else {
         continue;
       }
       if (x === null || y === null) continue;
-      // omitted fields fall back to the left-panel defaults
-      let settleR = k.ecLatWithin;
-      let crossD = k.ecLatD;
+      // Omitted fields fall back to the left-panel defaults — except on a RAMSETE movement, whose
+      // ec is a C++ default argument and so always the struct's own defaults (see sim.ts trajEc).
+      const ramseteEc = s.fn === 'ramsete.boomerangTo';
+      let settleR = ramseteEc ? 6 : k.ecLatWithin;
+      let crossD = ramseteEc ? -1 : k.ecLatD;
       if (ecArg?.kind === 'struct') {
         const f = ecArg.init.fields;
         if (f.settleWithin && typeof f.settleWithin.value === 'number') settleR = f.settleWithin.value;
@@ -863,6 +855,7 @@
         x,
         y,
         settleR,
+        offset: s.fn === 'moveTo' ? (seg.pids?.drive.targetOffset ?? 0) : 0,
         crossD,
         backward: seg.backward,
         heading: seg.end.h,
@@ -912,6 +905,14 @@
       <!-- POV lock counter-rotates the whole scene about the camera -->
       <g transform={worldTransform}>
       <image href={fieldImg} x={fieldRect.x} y={fieldRect.y} width={fieldRect.w} height={fieldRect.h} preserveAspectRatio="none" />
+
+      {#if gridLines.length}
+        <g class="grid">
+          {#each gridLines as l}
+            <line x1={l.x1} y1={l.y1} x2={l.x2} y2={l.y2} vector-effect="non-scaling-stroke" />
+          {/each}
+        </g>
+      {/if}
 
       <!-- simulated trajectory, per movement — replay Path.svelte design.
            trajectory gets this line too now: the robot runs the real
@@ -1034,7 +1035,7 @@
               vector-effect="non-scaling-stroke"
             />
           {/if}
-          <Waypoint x={w.x} y={w.y} settleR={w.settleR} crossD={w.crossD} backward={w.backward} heading={w.heading} />
+          <Waypoint x={w.x} y={w.y} settleR={w.settleR} offset={w.offset} crossD={w.crossD} backward={w.backward} heading={w.heading} />
         </g>
       {/each}
 
@@ -1061,6 +1062,13 @@
         <BoomerangOverlay override={boomOverride} />
       {/if}
 
+      <!-- the robot as the edited path starts, where the generator draws its start pose -->
+      {#if startGhost}
+        <g class="start-ghost">
+          <Robot x={startGhost.pose.x} y={startGhost.pose.y} h={startGhost.pose.h} width={holesToInches(settings.robotWidthHoles)} length={holesToInches(settings.robotLengthHoles)} />
+        </g>
+      {/if}
+
       <!-- robot at the playhead -->
       {#if pose}
         <Robot x={pose.x} y={pose.y} h={pose.h} width={holesToInches(settings.robotWidthHoles)} length={holesToInches(settings.robotLengthHoles)} />
@@ -1074,7 +1082,7 @@
       {#each editingTraj ? [] : handles as h (h.stmtIndex + ':' + h.role)}
         {@const sp = toScreen(h.x, h.y)}
         {@const isSel = selected === h.stmtIndex}
-        {@const secondary = h.role === 'heading' || h.role === 'startheading' || h.role === 'carrot' || h.role === 'glead'}
+        {@const secondary = SECONDARY.has(h.role)}
         {#if !secondary || isSel}
           {#if secondary && h.ox !== undefined && h.oy !== undefined}
             {@const op = toScreen(h.ox, h.oy)}
@@ -1088,6 +1096,12 @@
             <rect x={sp.sx - cr} y={sp.sy - cr} width={2 * cr} height={2 * cr} rx={0.4 * hs} transform="rotate(45 {sp.sx} {sp.sy})" class="knob carrot-knob" onpointerdown={(e) => startDrag(e, h)} role="presentation" />
           {:else if h.role === 'glead'}
             <circle cx={sp.sx} cy={sp.sy} r={1.3 * hs} class="knob glead-knob" onpointerdown={(e) => startDrag(e, h)} role="presentation" />
+          {:else if h.role === 'bmH1' || h.role === 'bmH2'}
+            <circle cx={sp.sx} cy={sp.sy} r={4 * hs} class="hit" onpointerdown={(e) => startDrag(e, h)} role="presentation" />
+            <circle cx={sp.sx} cy={sp.sy} r={1.1 * hs} class="bm-handle" />
+          {:else if h.role === 'bmPad'}
+            {@const cr = 1.3 * hs}
+            <rect x={sp.sx - cr} y={sp.sy - cr} width={2 * cr} height={2 * cr} transform="rotate(45 {sp.sx} {sp.sy})" class="knob bm-pad" style="fill: {h.color}" onpointerdown={(e) => startDrag(e, h)} role="presentation" />
           {:else}
             <!-- invisible drag hit for a movement tip (target / distance / start) -->
             {#if isSel}
@@ -1105,42 +1119,47 @@
         {/if}
       {/each}
 
-      <!-- BezierSegment path editing: draggable control points for every
-           segment of the selected path (or the selected trajectory's
-           path), shown only while that statement is selected. Look matches
-           PursuitField's spline editor: thin light stems, small white anchor
-           dots, small white handle dots — a bigger invisible circle underneath
-           each carries the actual drag hit-test, same as the generator's
-           hit+dot split. -->
+      <!-- path editing — the Trajectory Generator's editor: one tangent bar through each anchor
+           with a dot at each end, numbered anchors, cap/stop rings. Shown while the path, its
+           Trajectory, or the call that drives it is selected. -->
       {#if activePath}
-        <!-- the segment Insert midpoint / Delete anchor will act on (selectedSeg)
-             gets its own stem colour + a highlight ring under its anchors, so
-             which segment is "selected" is visible, not just remembered. -->
-        {#each pathStems as st (st.segIndex)}
-          {@const ap = toScreen(st.ax, st.ay)}
-          {@const hp = toScreen(st.hx, st.hy)}
-          {@const segSel = sandbox.selectedSeg !== null && Math.floor(st.segIndex) === sandbox.selectedSeg}
-          <line x1={ap.sx} y1={ap.sy} x2={hp.sx} y2={hp.sy} class="bz-stem" class:seg-sel={segSel} vector-effect="non-scaling-stroke" />
+        {#each handleBars as hb (hb.i)}
+          {@const ap = toScreen(hb.a.x, hb.a.y)}
+          {@const sel = sandbox.selectedAnchor === hb.i}
+          {@const op = hb.out ? toScreen(hb.out.x, hb.out.y) : ap}
+          {@const ip = hb.inn ? toScreen(hb.inn.x, hb.inn.y) : ap}
+          <g class="hbar" class:sel>
+            <polyline points="{ip.sx},{ip.sy} {ap.sx},{ap.sy} {op.sx},{op.sy}" class="stem" fill="none" vector-effect="non-scaling-stroke" />
+            {#if hb.out}
+              <g class="handle" role="presentation" onpointerdown={(e) => startPathDrag(e, { name: activePath.pathName, kind: 'handle', i: hb.i, side: 'out' })}>
+                <circle cx={op.sx} cy={op.sy} r={4 * hs} class="grab" />
+                <circle cx={op.sx} cy={op.sy} r={0.85 * hs} class="dot" />
+              </g>
+            {/if}
+            {#if hb.inn}
+              <g class="handle" role="presentation" onpointerdown={(e) => startPathDrag(e, { name: activePath.pathName, kind: 'handle', i: hb.i, side: 'in' })}>
+                <circle cx={ip.sx} cy={ip.sy} r={4 * hs} class="grab" />
+                <circle cx={ip.sx} cy={ip.sy} r={0.85 * hs} class="dot" />
+              </g>
+            {/if}
+          </g>
         {/each}
-        {#each pathPoints as p (p.segIndex + ':' + p.key)}
-          {@const sp = toScreen(p.x, p.y)}
-          {@const active = pathDrag?.segIndex === p.segIndex && pathDrag?.key === p.key}
-          {@const segSel = sandbox.selectedSeg === p.segIndex}
-          {#if p.key === 'a' || p.key === 'd'}
-            {@const anchorIdx = p.key === 'a' ? p.segIndex : p.segIndex + 1}
-            {@const anchorSel = sandbox.selectedAnchor === anchorIdx}
-            <g class="bz-anchor-grp" class:active class:seg-sel={segSel} onpointerdown={(e) => startPathDrag(e, p.segIndex, p.key)} role="presentation">
-              {#if segSel}<circle cx={sp.sx} cy={sp.sy} r={2.6 * hs} class="bz-seg-ring" vector-effect="non-scaling-stroke" />{/if}
-              {#if anchorSel}<circle cx={sp.sx} cy={sp.sy} r={3.6 * hs} class="bz-anchor-ring" vector-effect="non-scaling-stroke" />{/if}
-              <circle cx={sp.sx} cy={sp.sy} r={5 * hs} class="bz-hit" />
-              <circle cx={sp.sx} cy={sp.sy} r={0.95 * hs} class="bz-anchor" />
-            </g>
-          {:else}
-            <g class="bz-handle-grp" class:active class:seg-sel={segSel} onpointerdown={(e) => startPathDrag(e, p.segIndex, p.key)} role="presentation">
-              <circle cx={sp.sx} cy={sp.sy} r={4 * hs} class="bz-hit" />
-              <circle cx={sp.sx} cy={sp.sy} r={0.85 * hs} class="bz-handle" />
-            </g>
-          {/if}
+        {#each pathAnchorList as a, i (i)}
+          {@const sp = toScreen(a.x, a.y)}
+          {@const stopHere = i > 0 && pathAnchorList[i - 1]?.segStopEnd}
+          <g
+            class="anchor"
+            class:sel={sandbox.selectedAnchor === i}
+            role="presentation"
+            onpointerdown={(e) => startPathDrag(e, { name: activePath.pathName, kind: 'anchor', i })}
+          >
+            <circle cx={sp.sx} cy={sp.sy} r={5 * hs} class="hit" />
+            {#if a.segMaxVel !== undefined || stopHere}
+              <circle cx={sp.sx} cy={sp.sy} r={2.4 * hs} class="capring" class:stop={stopHere} vector-effect="non-scaling-stroke" />
+            {/if}
+            <circle cx={sp.sx} cy={sp.sy} r={0.95 * hs} class="core" />
+            <text x={sp.sx + 6.5 * hs} y={sp.sy - 5.5 * hs} font-size={3.2 * hs} class="num">{i + 1}</text>
+          </g>
         {/each}
       {/if}
       </g>
@@ -1152,6 +1171,18 @@
     <div class="coord">
       <span class="cx">{hoverCoord.x.toFixed(1)}</span><span class="csep">,</span><span class="cy">{hoverCoord.y.toFixed(1)}</span>
     </div>
+  {/if}
+
+  {#if dragInfo}
+    <div class="dragchip">
+      {#each dragInfo as [k, v]}
+        <span class="dk">{k}</span><span class="dv">{v}</span>
+      {/each}
+    </div>
+  {/if}
+
+  {#if activePath}
+    <div class="hint">dbl-click curve inserts · drag to shape · ⌫ delete · ⌘Z undo · ←→↑↓ nudge</div>
   {/if}
 
   <!-- follow cam: track the robot + POV heading lock + zoom, same as Replay -->
@@ -1273,69 +1304,126 @@
 
   /* SVG drag-handle glyphs — radii scale ÷zoom (constant screen size), strokes
      stay a fixed pixel width via non-scaling-stroke */
-  /* BezierSegment path editing — matches PursuitField's tangent bars: a thin
-     light stem, small white anchor/handle dots, white→gold while dragging.
-     Each dot sits on a bigger invisible circle that carries the drag hit-test
-     (PursuitField's .grab/.dot split). */
-  .bz-stem {
+  /* path editing — PursuitField's styles, so the two editors look the same */
+  .grid line {
+    stroke: rgba(255, 255, 255, 0.07);
+    stroke-width: 0.75;
+    pointer-events: none;
+  }
+  .anchor {
+    cursor: grab;
+  }
+  .anchor:active {
+    cursor: grabbing;
+  }
+  .anchor .hit {
+    fill: transparent;
+  }
+  .anchor .core {
+    fill: #f4f4f4;
+    transition: fill 0.12s ease;
+  }
+  .anchor:hover .core {
+    fill: #fff;
+  }
+  .anchor.sel .core {
+    fill: #fbbf24;
+  }
+  .anchor .num {
+    fill: rgba(255, 255, 255, 0.5);
+    font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+    font-weight: 700;
+    pointer-events: none;
+  }
+  .anchor.sel .num {
+    fill: rgba(251, 191, 36, 0.9);
+  }
+  .anchor .capring {
+    fill: none;
+    stroke: #38bdf8;
+    stroke-width: 1.3;
+  }
+  .anchor .capring.stop {
+    stroke: #f87171;
+    stroke-width: 1.8;
+  }
+  .hbar .stem {
     stroke: rgba(255, 255, 255, 0.22);
     stroke-width: 1;
     opacity: 0.5;
     pointer-events: none;
+    transition: stroke 0.12s ease;
   }
-  /* the segment Insert midpoint / Delete anchor targets (selectedSeg) — a
-     brighter stem + a ring under its anchors, so the target reads at a
-     glance instead of only being remembered internally. */
-  .bz-stem.seg-sel {
-    stroke: rgba(251, 191, 36, 0.6);
-    opacity: 0.85;
-  }
-  .bz-seg-ring {
-    fill: none;
-    stroke: rgba(251, 191, 36, 0.55);
-    stroke-width: 1.2;
-    pointer-events: none;
-  }
-  /* the anchor the selected-anchor widget (SandboxPathPanel) is editing — a
-     second, larger ring so it reads distinctly from the segment ring above.
-     Cyan instead of amber: matches trajectory's own movement color. */
-  .bz-anchor-ring {
-    fill: none;
-    stroke: rgba(6, 182, 212, 0.8);
-    stroke-width: 1.3;
-    pointer-events: none;
-  }
-  .bz-anchor-grp,
-  .bz-handle-grp {
+  .hbar .handle {
     cursor: grab;
   }
-  .bz-anchor-grp:active,
-  .bz-handle-grp:active {
+  .hbar .handle:active {
     cursor: grabbing;
   }
-  .bz-hit {
+  .hbar .handle .grab {
     fill: transparent;
   }
-  .bz-anchor {
-    fill: #f4f4f4;
-    transition: fill 0.12s ease;
-  }
-  .bz-anchor-grp:hover .bz-anchor {
-    fill: #fff;
-  }
-  .bz-anchor-grp.active .bz-anchor {
-    fill: #fbbf24;
-  }
-  .bz-handle {
+  .hbar .handle .dot {
     fill: rgba(240, 240, 240, 0.95);
     opacity: 0.5;
     transition: fill 0.12s ease;
   }
-  .bz-handle-grp:hover .bz-handle {
+  .hbar .handle:hover .dot {
     fill: #fff;
   }
-  .bz-handle-grp.active .bz-handle {
+  .hbar.sel .stem {
+    stroke: rgba(251, 191, 36, 0.55);
+  }
+  .hbar.sel .handle .dot {
     fill: #fbbf24;
+  }
+  .start-ghost {
+    opacity: 0.35;
+    pointer-events: none;
+  }
+  .dragchip {
+    position: absolute;
+    top: 30px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+    font-size: 10px;
+    color: var(--text-primary);
+    background: rgba(0, 0, 0, 0.55);
+    padding: 3px 8px;
+    border-radius: var(--radius-small);
+    pointer-events: none;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.3);
+  }
+  .dragchip .dk {
+    font-size: 8px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--text-ghost);
+    margin-left: 4px;
+  }
+  .dragchip .dk:first-child {
+    margin-left: 0;
+  }
+  .dragchip .dv {
+    color: #fbbf24;
+    font-weight: 700;
+  }
+  .hint {
+    position: absolute;
+    bottom: 14px;
+    left: 12px;
+    max-width: calc(100% - 250px);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 9px;
+    color: var(--text-ghost);
+    pointer-events: none;
   }
 
   .knob {
@@ -1358,6 +1446,15 @@
   .glead-knob {
     fill: #b0b0c8;
     stroke: rgba(0, 0, 0, 0.4);
+    stroke-width: 0.8;
+  }
+  /* ramsete.boomerangTo: handle dots match the path editor's, padding is a small diamond */
+  .bm-handle {
+    fill: #f4f4f4;
+    pointer-events: none;
+  }
+  .bm-pad {
+    stroke: rgba(0, 0, 0, 0.45);
     stroke-width: 0.8;
   }
   /* draggable movement TIP: invisible hit target + on-demand marker */

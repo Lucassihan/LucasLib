@@ -4,23 +4,23 @@
 #include "coreConfigs.h"
 #include "pid.h"
 
-struct LateralExitConditions {
+struct LateralExitCondition {
     double t   = 5000;
-    double v   = 2;
+    double v   = 1 ;
     double d   = -1;
 
-    double settleWithin = 12;
+    double settleWithin = 6;
 };
 
-struct TurnExitConditions {
+struct TurnExitCondition {
     double t = 5000;
-    double v = 0.35;
+    double v = 0.1;
     double d = -1;
 
-    double settleWithin = 20;
+    double settleWithin = 10;
 };
 
-bool checkLateralExit(LateralExitConditions& ec, double startTime,
+bool checkLateralExit(LateralExitCondition& ec, double startTime,
                       bool hasPointTarget = true);
 
-bool checkTurnExit(TurnExitConditions& ec, double startTime);
+bool checkTurnExit(TurnExitCondition& ec, double startTime);

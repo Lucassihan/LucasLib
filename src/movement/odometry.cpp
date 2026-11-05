@@ -1,9 +1,9 @@
 #include "movement/odometry.h"
-#include "ramsete/util/ramseteController.h"
 #include "coreConfigs.h"
 #include "util.h"
 #include "misc/sylibUtilities.h"
 #include "debugger/debugger.h"
+#include "autoReset/autoReset.h"
 
 #include <cmath>
 
@@ -22,6 +22,24 @@ Odometry::Odometry(OdometryConfig config) : odomConfigs(config) {
   leftEncoder  = pickMotor(odomConfigs.driveEncoder, fl, ml, bl);
   rightEncoder = pickMotor(odomConfigs.driveEncoder, fr, mr, br);
 
+  // No device reads here: chassis is a global, so this runs during static init before the
+  // devices have reported, and every position would seed as 0. odometryTask calls seedBaselines
+  // once they are live.
+
+  // Expose the configured mount offsets, then seed the intersection point consistent with the
+  // start pose (x = y = h = 0): trackedX/trackedY = (x, y) + the offset vector rotated by heading.
+  xTrackerOffset = odomConfigs.xTrackerOffset;
+  yTrackerOffset = odomConfigs.yTrackerOffset;
+
+  double hr = TO_RAD(h);
+  trackedX = x + ( yTrackerOffset * cos(hr) + xTrackerOffset * sin(hr));
+  trackedY = y + (-yTrackerOffset * sin(hr) + xTrackerOffset * cos(hr));
+}
+
+//Baselines every delta is measured from. The rotation sensor and IMU keep their counts between
+//program runs while the brain stays on, so a baseline read before the devices report (static init
+//returns 0) makes the first window integrate the whole stored count as motion.
+void Odometry::seedBaselines() {
   lastIMU1     = odomConfigs.imu1->rotation(rotationUnits::deg);
   lastLeftPos  = leftEncoder->position(rotationUnits::deg);
   lastRightPos = rightEncoder->position(rotationUnits::deg);
@@ -30,29 +48,14 @@ Odometry::Odometry(OdometryConfig config) : odomConfigs(config) {
     lastIMU2 = odomConfigs.imu2->rotation(rotationUnits::deg);
   }
 
-  // Seed the Y/X accumulation baselines (scalar raw positions: tracker degrees, or the
-  // average of the two drive encoders when there is no Y tracker).
   lastYPos = yRawPosition();
   lastXPos = xRawPosition();
 
-  // Per-axis noise floors, in raw sensor degrees (compared BEFORE scaling to inches).
-  // A V5 rotation sensor resolves 360/4096 deg/tick (~0.088); a drive encoder resolves
-  // 360/ticksPerRev deg/tick, where ticksPerRev is fixed by its gear cartridge.
-  const double kRotationSensorDeg = 360.0 / 4096.0;  // ~0.0879 deg/tick
+  lastYStamp = yDeviceStamp();
+  lastXStamp = hasXTracker ? odomConfigs.xTracker->timestamp() : 0;
 
-  yNoiseThreshold = hasYTracker ? kRotationSensorDeg : motorTickDegrees();
-  // X is always a rotation sensor when present; with no X tracker rawX stays 0, which this
-  // floor filters out, so trackX is never called.
-  xNoiseThreshold = kRotationSensorDeg;
-
-  // Expose the configured mount offsets, then seed the intersection point consistent with the
-  // start pose (x = y = h = 0): trueX/trueY = (x, y) + the offset vector rotated by heading.
-  xTrackerOffset = odomConfigs.xTrackerOffset;
-  yTrackerOffset = odomConfigs.yTrackerOffset;
-
-  double hr = TO_RAD(h);
-  trueX = x + ( yTrackerOffset * cos(hr) + xTrackerOffset * sin(hr));
-  trueY = y + (-yTrackerOffset * sin(hr) + xTrackerOffset * cos(hr));
+  dhAccumDeg  = 0;
+  dhAccumDegX = 0;
 }
 
 //setPos
@@ -62,18 +65,13 @@ void Odometry::setPos(double newX, double newY, double newH) {
   h = newH;
 
   // x/y is the desired point; back-compute the intersection point that trackX/trackY integrate,
-  // so the next applyPoseOffsets reproduces this pose exactly. (trueX/trueY = desired + R(h)*offset.)
+  // so the next applyPoseOffsets reproduces this pose exactly. (trackedX/trackedY = desired + R(h)*offset.)
   double hr = TO_RAD(newH);
-  trueX = newX + ( yTrackerOffset * cos(hr) + xTrackerOffset * sin(hr));
-  trueY = newY + (-yTrackerOffset * sin(hr) + xTrackerOffset * cos(hr));
+  trackedX = newX + ( yTrackerOffset * cos(hr) + xTrackerOffset * sin(hr));
+  trackedY = newY + (-yTrackerOffset * sin(hr) + xTrackerOffset * cos(hr));
 
-  // The heading reference jumps with the pose. justResetPos alone isn't enough: it is only
-  // consumed inside updateVelocity(), which is gated on both trackers having moved, so a robot
-  // standing still after a setPos can hold a stale reference indefinitely, and the teleport then
-  // reads as real rotation. (v is immune — it comes off the encoder, which a setPos never touches.)
-  lastVRefH = h;
-
-  justResetPos = true;
+  // Neither velocity needs anything from here. v comes off the encoder and ω off the gyro, and a
+  // setPos touches neither device, so a teleport cannot read as motion in either channel.
 }
 
 //conversion helpers
@@ -83,16 +81,6 @@ double Odometry::motorDegsToInches(double deg) {
 
 double Odometry::trackerDegsToInches(double deg, double diameter) {
   return deg * (diameter * M_PI) / 360.0;
-}
-
-//Drive-encoder angular resolution (degrees per tick), set by the gear cartridge:
-//  36:1 -> 1800 ticks/rev, 18:1 -> 900, 6:1 -> 300.  resolution = 360 / ticksPerRev.
-double Odometry::motorTickDegrees() {
-  double ticksPerRev = 900.0;  // 18:1 (green) default
-  gearSetting cartridge = leftEncoder->getMotorCartridge();
-  if (cartridge == ratio36_1) ticksPerRev = 1800.0;
-  else if (cartridge == ratio6_1) ticksPerRev = 300.0;
-  return 360.0 / ticksPerRev;
 }
 
 //Degrees per second the vertical encoder reads at the drive's free speed. Only the sylib gain
@@ -120,7 +108,7 @@ double Odometry::yEncoderFullScale() {
 //window from measured acceleration, so there is no fixed sample count left for anyone to pick.
 //Runs every tick — the estimator gates itself on the device's clock, and it wants a call per
 //sample, not a call per accumulation.
-void Odometry::updateEncoderVelocity() {
+void Odometry::updateV() {
   double   position  = 0;
   uint32_t timestamp = 0;
 
@@ -188,8 +176,8 @@ double Odometry::resolveHeading(double dIMU1, double dIMU2, double dLDeg, double
     return scaled2;
   }
 
-  if (fabs(scaled1 - scaled2) >= 5.0) {
-    double dhWheelsDeg = (motorDegsToInches(dRDeg) - motorDegsToInches(dLDeg))
+  if (fabs(scaled1 - scaled2) >= 10.0) {
+    double dhWheelsDeg = (motorDegsToInches(dLDeg) - motorDegsToInches(dRDeg))
                          / odomConfigs.trackwidth * (180.0 / M_PI);
 
     if (fabs(scaled1 - dhWheelsDeg) <= fabs(scaled2 - dhWheelsDeg)) {
@@ -230,26 +218,24 @@ void Odometry::trackHeading() {
 }
 
 //applyPoseOffsets -- derive the desired tracking point (x, y) from the integrated intersection
-//point (trueX, trueY). The intersection sits a fixed vector off the desired point in the robot
+//point (trackedX, trackedY). The intersection sits a fixed vector off the desired point in the robot
 //frame, so the desired point is the intersection minus that vector rotated into the field:
-//  x = trueX - (offsetY*cos h + offsetX*sin h)
-//  y = trueY - (-offsetY*sin h + offsetX*cos h)
-//With both offsets 0 this collapses to x = trueX, y = trueY. It's a pure function of
-//(trueX, trueY, h), so it always lands exactly right for the current state -- no accumulated
-//offset state to drift, and a skipped (noise) tick just means x/y refreshes on the next call.
+//  x = trackedX - (offsetY*cos h + offsetX*sin h)
+//  y = trackedY - (-offsetY*sin h + offsetX*cos h)
+//With both offsets 0 this collapses to x = trackedX, y = trackedY. It's a pure function of
+//(trackedX, trackedY, h), so it always lands exactly right for the current state -- no accumulated
+//offset state to drift.
 //  offsetX = X tracker's forward (+Y) offset; offsetY = Y tracker's lateral (+X) offset.
 void Odometry::applyPoseOffsets(double offsetX, double offsetY) {
   double hr = TO_RAD(h);
   double gx =  offsetY * cos(hr) + offsetX * sin(hr);
   double gy = -offsetY * sin(hr) + offsetX * cos(hr);
 
-  x = trueX - gx;
-  y = trueY - gy;
+  x = trackedX - gx;
+  y = trackedY - gy;
 }
 
-//Raw rotation (degrees) accumulated on each axis since the last accumulation. odometryTask
-//gates these against the noise floor BEFORE any scaling. No side effects -- the baseline only
-//advances when trackY/trackX actually consume the delta, so sub-threshold motion stays banked.
+//Raw rotation (degrees) since the last accumulation. No side effects.
 double Odometry::yRawDeltaDeg() {
   return yRawPosition() - lastYPos;
 }
@@ -258,7 +244,38 @@ double Odometry::xRawDeltaDeg() {
   return xRawPosition() - lastXPos;
 }
 
-void Odometry::trackY(double rawDeltaDeg) {
+//Device publish clock, in the device's ms. vexMotorPositionRawGet is the only route to it.
+uint32_t Odometry::yDeviceStamp() {
+  if (hasYTracker) return odomConfigs.yTracker->timestamp();
+
+  uint32_t stamp = 0;
+  vexMotorPositionRawGet(leftEncoder->index(), &stamp);
+  return stamp;
+}
+
+//Accumulation gate: one window per publish at any speed. CONSUMES the stamp -- call once per tick.
+bool Odometry::yEncoderPublishedNewData() {
+  uint32_t stamp = yDeviceStamp();
+  if (stamp == lastYStamp) return false;
+
+  lastYStamp = stamp;
+  return true;
+}
+
+//No X tracker means no device to ask, and xRawPosition() is a constant 0.
+bool Odometry::xEncoderPublishedNewData() {
+  if (not hasXTracker) return false;
+
+  uint32_t stamp = odomConfigs.xTracker->timestamp();
+  if (stamp == lastXStamp) return false;
+
+  lastXStamp = stamp;
+  return true;
+}
+
+void Odometry::trackY() {
+  double rawDeltaDeg = yRawDeltaDeg();
+
   double dYInches = hasYTracker ? trackerDegsToInches(rawDeltaDeg, odomConfigs.yTrackerDiameter)
                                 : motorDegsToInches(rawDeltaDeg);
 
@@ -266,28 +283,28 @@ void Odometry::trackY(double rawDeltaDeg) {
   double gdx = dYInches * sin(headingRad);
   double gdy = dYInches * cos(headingRad);
 
-  trueX += gdx;
-  trueY += gdy;
+  trackedX += gdx;
+  trackedY += gdy;
 
   //Used for relative movements like driveForward()/driveBackward()
   yInchesTracked += dYInches;
 
-  double dhRad = TO_RAD(dhAccumDeg);
-  lastArcRadius = (fabs(dhRad) < 1e-6) ? 1e9 : dYInches / dhRad;  // near-straight -> large sentinel
   dhAccumDeg = 0;
 
   lastYPos += rawDeltaDeg;
 }
 
-void Odometry::trackX(double rawDeltaDeg) {
+void Odometry::trackX() {
+  double rawDeltaDeg = xRawDeltaDeg();
+
   double dXInches = trackerDegsToInches(rawDeltaDeg, odomConfigs.xTrackerDiameter);
 
   double headingRad = TO_RAD(h - dhAccumDegX / 2.0);  // window midpoint, not end
   double gdx =  dXInches * cos(headingRad);
   double gdy = -dXInches * sin(headingRad);
 
-  trueX += gdx;
-  trueY += gdy;
+  trackedX += gdx;
+  trackedY += gdy;
 
   xInchesTracked += dXInches;
 
@@ -295,87 +312,21 @@ void Odometry::trackX(double rawDeltaDeg) {
   dhAccumDegX = 0;  // X window consumed; start banking the heading swing afresh for the next step
 }
 
-void Odometry::updateVelocity() {
-  static uint64_t lastTime = vex::timer::systemHighResolution();
+//ω in rad/s, read off the gyro rather than differenced off the pose, so a setPos cannot read as
+//rotation. Multipliers and dead-IMU verdicts are resolveHeading's, so ω and h believe one sensor.
+void Odometry::updateω() {
+  double rate1 = odomConfigs.imu1->gyroRate(axisType::zaxis, velocityUnits::dps)
+                 * odomConfigs.imu1_multiplier;
 
-  uint64_t now = vex::timer::systemHighResolution();
-
-  double timeSinceLastTracked = (now - lastTime) / 1000000.0;
-
-  // Two samples inside the same scheduler tick divide a real rotation by almost nothing, and the
-  // result is not a fast robot — it's thousands of deg/s. That lands in the turn channel's error
-  // term as kP·(target − ω) and pins the drive at 12 V. Hold the previous ω and let the rotation
-  // accumulate until a real interval has passed; returning early deliberately leaves lastVRefH
-  // alone so nothing is lost.
-  if (timeSinceLastTracked < 0.0005) {
+  if (not hasSecondIMU or imu2Dead) {
+    ω = TO_RAD(rate1);
     return;
   }
 
-  ωRaw = TO_RAD((h - lastVRefH) / timeSinceLastTracked);
+  double rate2 = odomConfigs.imu2->gyroRate(axisType::zaxis, velocityUnits::dps)
+                 * odomConfigs.imu2_multiplier;
 
-  // Before the history sees it: a teleport's reading is not a measurement, and averaging it in
-  // would spread one bad sample across the next five.
-  if (justResetPos) {
-    ωRaw = 0;
-    justResetPos = false;
-  }
-
-  // Pushed either way, so switching smoothing on mid-run reads a warm history instead of ramping
-  // up from zero.
-  double ωSmoothed = ωHistory.push(ωRaw, ramsete.smoothedωSamples);
-
-  ω = ramsete.smoothω ? ωSmoothed : ωRaw;
-
-  lastVRefH = h;
-  lastTime = now;
-}
-
-//readWall
-void Odometry::readWall(int wall, int sensor, bool bypassSettleDelay) {
-  double distanceReading = 0;
-  DistanceSensorOffset mount;
-
-  if (sensor == 1) {
-    distanceReading = DistSensor1.objectDistance(inches);
-    mount           = odomConfigs.sensor1Offset;
-  } else if (sensor == 2) {
-    distanceReading = DistSensor2.objectDistance(inches);
-    mount           = odomConfigs.sensor2Offset;
-  } else if (sensor == 3) {
-    distanceReading = DistSensor3.objectDistance(inches);
-    mount           = odomConfigs.sensor3Offset;
-  } else if (sensor == 4) {
-    distanceReading = DistSensor4.objectDistance(inches);
-    mount           = odomConfigs.sensor4Offset;
-  }
-
-  // Rotate the sensor's 2D local mount into the field frame using the current heading
-  // (0 = +Y, CW+): y (forward) runs along (sin h, cos h), x (right) along (cos h, -sin h).
-  double hRad = TO_RAD(h);
-  double mountFieldX = mount.y * sin(hRad) + mount.x * cos(hRad);
-  double mountFieldY = mount.y * cos(hRad) - mount.x * sin(hRad);
-
-  // walls 1 & 2 are positive edges (+48), walls 3 & 4 are negative edges (-48)
-  double edgeSign = (wall <= 2) ? 1 : -1;
-
-  // With the robot square to the wall, the reading is the perpendicular gap from the
-  // sensor face to the wall, so the face sits at edgeSign*(48 - reading) on the wall's
-  // axis. Subtracting the mount's component on that axis lands the tracking center.
-  double faceAxis = edgeSign * (48.0 - distanceReading);
-
-  debugger::readWallBefore();  // snapshot the pre-correction pose (no-op unless capturing)
-
-  // walls 1 & 3 set X, walls 2 & 4 set Y
-  //    2
-  // 3     1
-  //    4
-  if (wall == 1 or wall == 3) {
-    setPos(faceAxis - mountFieldX, y, h);
-  } else if (wall == 2 or wall == 4) {
-    setPos(x, faceAxis - mountFieldY, h);
-  }
-
-  debugger::readWall(wall, sensor);  // log the correction (pre snapshot -> corrected pose)
+  ω = TO_RAD(imu1Dead ? rate2 : (rate1 + rate2) / 2.0);
 }
 
 //helper math
@@ -440,8 +391,11 @@ double Odometry::distanceTo(double targetX, double targetY, bool backward) {
   return dist;
 }
 
+//r = v/ω off the velocity channels, not a per-window ds/dθ: the window is one publish now, and
+//the encoder and IMU clocks beat, so some windows caught no heading at all.
 double Odometry::travelArcRadius() {
-  return lastArcRadius;
+  if (fabs(ω) < 1e-6) return 1e9;   // straight
+  return v / ω;
 }
 
 //Signed forward displacement from a captured start point, projected onto the
@@ -463,32 +417,59 @@ void Odometry::clearTrackedInches() {
   xInchesTracked = 0;
 }
 
+//The config decides which IMUs exist, so the caller never has to. Calibration zeroes the IMU's
+//rotation, and trackHeading differences rotation tick to tick, so h absorbs that zeroing as one jump.
+void Odometry::calibrateIMUs() {
+  odomConfigs.imu1->calibrate();
+  if (hasSecondIMU) odomConfigs.imu2->calibrate();
+
+  while (odomConfigs.imu1->isCalibrating() or (hasSecondIMU and odomConfigs.imu2->isCalibrating())) {
+    delay(10);
+  }
+}
+
+double msSinceLastAutoReset = 0;
+bool autoResetJustUpdated = false;
+bool recievedNewEncoderData = false;
+
 int odometryTask() {
+  // Wait for the Y device's first publish so the baselines come from a live packet, not the
+  // zeros static init saw. Bounded so an unplugged sensor cannot hold the task here.
+  for (int i = 0; i < 200 and chassis.yDeviceStamp() == 0; i++) delay(1);
+  chassis.seedBaselines();
+
   while (true) {
     chassis.trackHeading();
 
-    if (fabs(chassis.yRawDeltaDeg()) > chassis.yNoiseThreshold) {
-      chassis.trackY(chassis.yRawDeltaDeg());
-      chassis.nEncodersUpdated += 1;
-    }
-    if (fabs(chassis.xRawDeltaDeg()) > chassis.xNoiseThreshold) {
-      chassis.trackX(chassis.xRawDeltaDeg());
-      chassis.nEncodersUpdated += 1;
+    //Both of these functions don't rely on robot pose
+    chassis.updateω();
+    chassis.updateV();
+
+    if (chassis.yEncoderPublishedNewData()) {
+      chassis.trackY();
+      recievedNewEncoderData = true;
     }
 
-    if (chassis.nEncodersUpdated > 0) {
+    if (chassis.xEncoderPublishedNewData()) {
+      chassis.trackX();
+      recievedNewEncoderData = true;
+    }
+
+    if (autoReset.on and msSinceLastAutoReset >= 20) {
+      autoReset.update();
+
+      msSinceLastAutoReset = 0;
+      autoResetJustUpdated = true;
+    }
+    
+    if (recievedNewEncoderData or autoResetJustUpdated) {
       chassis.applyPoseOffsets(chassis.xTrackerOffset, chassis.yTrackerOffset);
+
+      autoResetJustUpdated = false;
+      recievedNewEncoderData = false;
     }
 
-    int needed = chassis.hasXTracker ? 2 : 1;
-    if (chassis.nEncodersUpdated >= needed) {
-      chassis.updateVelocity();
-      chassis.nEncodersUpdated = 0;
-    }
-
-    //Last, so the tracker's off-center correction uses this tick's ω rather than the previous one.
-    chassis.updateEncoderVelocity();
-
+    msSinceLastAutoReset += 1;
     delay(1);
   }
 }

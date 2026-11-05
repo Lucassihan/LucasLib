@@ -1,6 +1,6 @@
 #pragma once
 
-// debugger — records movements and a 10ms tick stream into RAM during an auton, then dumps a LUCASLIB_TRACE for the Debugger app. No-op until start().
+// debugger — records movements and a 10ms tick stream into RAM during an auton, then writes a LUCASLIB_TRACE to the microSD for the Debugger app. No-op until start().
 
 #include "movement/exitConditions.h"
 #include "movement/movementUtils.h"   // BoomParams
@@ -16,21 +16,21 @@ namespace debugger {
 void start(const char* autonName);
 // Writes to the microSD as <autonName>.txt, the name start() was given. Never
 // overwrites: an existing traj.txt pushes the new one to traj2.txt, traj3.txt…
-// With no card it falls back to dumping over the console so the run isn't lost.
+// With no card the trace is lost — the brain screen says so.
 void stop();
 
 // ---- Movement tags: already placed in movement.cpp ----
 void moveTurn(const char* type, double targetHeading,
-              const TurnExitConditions& ec, double partiality = 0);
+              const TurnExitCondition& ec, double partiality = 0);
 void movePointTurn(const char* type, double tx, double ty,
-                   const TurnExitConditions& ec, double partiality = 0);
+                   const TurnExitCondition& ec, double partiality = 0);
 void moveStraight(const char* type, double distance, double heading,
-                  const LateralExitConditions& ec, bool backward);
+                  const LateralExitCondition& ec, bool backward);
 // cosineScaling is what this movement hands blendOutputs, not what it does with the cosine: ramsete.moveTo folds it into drivePow and blends with the stage OFF.
 void movePoint(const char* type, double tx, double ty,
-               const LateralExitConditions& ec, bool backward,
+               const LateralExitCondition& ec, bool backward,
                bool cosineScaling = true);
-void moveBoomerang(const BoomParams& bp, const LateralExitConditions& ec);
+void moveBoomerang(const BoomParams& bp, const LateralExitCondition& ec);
 
 // Names the NEXT movement the debugger opens, overriding the type that tag passes.
 // A movement built on top of another one — ramsete.boomerangTo is a bake handed straight to
@@ -78,8 +78,5 @@ void probeRamseteMove(double crossTrack);
 // Call readWallBefore() right before the setPos() correction and readWall() right after, so no before/after locals leak into the odometry code.
 void readWallBefore();
 void readWall(int wall, int sensor);
-
-// ---- Screen tasks check this so the dump can take the console cleanly ----
-bool screensMuted();
 
 } // namespace debugger

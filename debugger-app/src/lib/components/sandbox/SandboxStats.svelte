@@ -30,13 +30,10 @@
 
   const turnish = $derived(!!seg && isTurn(seg.fn));
   const openLoop = $derived(!!seg && (seg.fn === 'wait' || seg.fn === 'delay' || seg.fn === 'voldrive'));
-  // trajectory has no drivePID/headingPID channel — its volts come
-  // straight from the velocity controllers (config.cpp), so the P/I/D term
-  // grid would just be showing synthesized numbers computed against the wrong
-  // error signal. Treated like open loop for the readout, with its own honest
-  // note instead of "no PID activity" (there IS closed-loop tracking, via the
-  // RAMSETE law — just not in a P/I/D shape this card can show).
-  const isTrajectory = $derived(!!seg && seg.fn === 'ramsete.trajectory');
+  // While a RAMSETE follower is on its schedule there is no drivePID/headingPID channel — the law
+  // commands speeds directly — so the P/I/D grid gives way to the law's readout. Its hold and tail
+  // stages DO run drivePID/headingPID, and show the cards like any other lateral.
+  const isTrajectory = $derived(!!seg && (seg.fn === 'ramsete.trajectory' || seg.fn === 'ramsete.boomerangTo') && tick?.rsStage === 'schedule');
   const turnChanLabel = $derived(turnish ? 'Turn PID' : 'Heading PID');
 
   // sandbox exit reasons → replay's ExitGlyph categories
@@ -48,17 +45,20 @@
     return 'settle';
   }
 
-  // 'schedule' is the only sandbox exit reason that needs a friendlier label —
-  // the rest (timeout, settle, perpLine, angle, dist) already read fine raw.
+  // the RAMSETE follower's own endings need a friendlier label — the rest
+  // (timeout, settle, perpLine, angle, dist) already read fine raw.
   function exitLabel(reason: string): string {
-    return reason === 'schedule' ? 'schedule end' : reason;
+    if (reason === 'schedule') return 'schedule end';
+    if (reason === 'hold') return 'hold settled';
+    if (reason === 'padding') return 'straight tail settled';
+    return reason;
   }
 
   const tStart = $derived(seg?.ticks.length ? seg.ticks[0].t : 0);
   const tEnd = $derived(seg?.ticks.length ? seg.ticks[seg.ticks.length - 1].t : 1);
 
   // trajectory's "Trajectory" readout: tracking error is corrected by
-  // the RAMSETE law directly (see runTrajectory in sim.ts), not a
+  // the RAMSETE law directly (see followSchedule in sim.ts), not a
   // P/I/D channel object, so there's no P/I/D breakdown to show here — de/he
   // stay unset on a trajectory tick. dp/tp are the law's COMMANDED speed/turn
   // rate, scaled the same volts-equivalent way every other movement's output

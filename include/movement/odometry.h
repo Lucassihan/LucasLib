@@ -12,8 +12,8 @@ enum DriveEncoderPosition {
 
 // Where a wall-reset distance sensor is mounted, as axis distances from the tracking center in the robot's LOCAL frame.
 struct DistanceSensorOffset {
-  double y = 0;   // + = sensor face sits in front of the tracking center
   double x = 0;   // + = sensor face sits to the right of the tracking center
+  double y = 0;   // + = sensor face sits in front of the tracking center
 };
 
 struct OdometryConfig {
@@ -21,21 +21,20 @@ struct OdometryConfig {
   inertial* imu2               = nullptr;  // omit for single-IMU
   rotation* yTracker           = nullptr;  // omit to use motor encoders for Y
   rotation* xTracker           = nullptr;  // omit for no X tracking
-  double    trackwidth         = 0;
+
   double    imu1_multiplier    = 1.0;
   double    imu2_multiplier    = 1.0;
+  
   double    yTrackerDiameter   = 0;
   double    xTrackerDiameter   = 0;
+
   double    yTrackerOffset     = 0;
   double    xTrackerOffset     = 0;
+
+  double    trackwidth         = 0;
   double    driveWheelDiameter = 0;        // used for motor-encoder Y and heading tiebreaker
   double    driveGearRatio     = 1.0;      // wheel rotations per motor rotation
   DriveEncoderPosition driveEncoder = front;  // which motor pair to use for motor-encoder Y tracking
-
-  DistanceSensorOffset sensor1Offset;
-  DistanceSensorOffset sensor2Offset;
-  DistanceSensorOffset sensor3Offset;
-  DistanceSensorOffset sensor4Offset;
 };
 
 class Odometry {
@@ -45,16 +44,12 @@ public:
   double h = 0;
 
   // Raw integrated pose: the intersection of the two tracker axes, before mount offsets.
-  double trueX = 0;
-  double trueY = 0;
+  double trackedX = 0;
+  double trackedY = 0;
 
   // Wheel-rolled distance in the robot's local frame since the last clearTrackedInches().
   double yInchesTracked = 0;
   double xInchesTracked = 0;
-
-  // Per-axis noise floor in RAW sensor degrees; a smaller delta is below the sensor's resolution. Set in the constructor from the sensor type.
-  double yNoiseThreshold = 0;
-  double xNoiseThreshold = 0;
 
   // Tracker mount offsets, copied from config so odometryTask can hand them to applyPoseOffsets. Both 0 = track the axis intersection.
   double xTrackerOffset = 0;   // X tracker's forward (+Y) distance from the desired tracking point
@@ -62,27 +57,28 @@ public:
 
   Odometry(OdometryConfig config);
 
-  double getTrackwidth() { return odomConfigs.trackwidth; }  // for trace export
+  void seedBaselines();   // take every delta baseline off the live devices; odometryTask calls it once before its loop
 
   void setPos(double newX, double newY, double newH);
 
   // --- per-tick tracking, driven by odometryTask (HongKou straight-line model) ---
-  void   trackHeading();               // fuse the IMU(s) and advance heading; runs every tick, never noise-gated
-  double yRawDeltaDeg();               // raw rotation since the last accumulation, BEFORE scaling — what odometryTask gates
-  double xRawDeltaDeg();
-  void   trackY(double rawDeltaDeg);   // scale to inches and integrate into the axis-intersection point
-  void   trackX(double rawDeltaDeg);
+  void   trackHeading();                    // fuse the IMU(s) and advance heading; runs every tick
+  bool   yEncoderPublishedNewData();        // accumulation gate; CONSUMES the stamp
+  bool   xEncoderPublishedNewData();        // false with no X tracker
+  void   trackY();                          // scale to inches and integrate into the axis-intersection point
+  void   trackX();
   void   applyPoseOffsets(double offsetX, double offsetY);  // intersection point → desired tracking point; call after trackY/trackX
-  void updateVelocity();
-  void updateEncoderVelocity();        // fills `velocity`; runs every tick, never noise-gated
+  void   updateω();                         // fills `ω` off the IMU's gyro rate; runs every tick
+  void   updateV();                         // fills `v` off the Y tracker or drive pair; runs every tick
+  uint32_t yDeviceStamp();                  // publish clock of whichever device feeds Y (tracker, or the left drive motor)
 
   void clearTrackedInches();
-  void readWall(int wall, int sensor, bool bypassSettleDelay = false);
+  void calibrateIMUs();                     // calibrates every configured IMU and blocks until all report done
 
   double wrapAngle(double angle);
   double distanceTo(double targetX, double targetY, bool backward = false);
 
-  // Signed radius (in) of the arc traced over the last Y accumulation, r = ds/dtheta. Sign follows heading change (CW+); near-straight returns ~1e9.
+  // Signed radius (in) of the arc the robot is on, r = v/ω. Sign follows heading change (CW+); near-straight returns 1e9.
   double travelArcRadius();
   double forwardProgress(double startX, double startY, double headingDeg);
   // No `backward` on the heading errors: a heading is always where the NOSE points. The 180 a tail-first approach needs belongs to angleToPoint.
@@ -94,17 +90,15 @@ public:
   double positivePointHeadingError(double targetX, double targetY, bool backward = false);
   double negativePointHeadingError(double targetX, double targetY, bool backward = false);
 
-  //Velocities, in inches. Smoothed — this is what the velocity layer reads through setSource.
-  //v is the vertical encoder's own reading, ω is the pose's, so a setPos moves ω and never v.
+  //v in inches/s, ω in rad/s. v is smoothed — this is what the velocity layer reads through setSource.
+  //Both come straight off a device, v the vertical encoder and ω the gyro, so a setPos moves neither.
   double v;
   double ω;
 
-  // The same two before smoothing. Nothing steers off these; they are what a trace should carry if
-  // the question is how noisy the measurement itself is.
+  // v before smoothing. Nothing steers off it; it is what a trace should carry if the question is
+  // how noisy the measurement itself is.
   double vRaw;
-  double ωRaw;
 
-  int nEncodersUpdated;
   bool hasYTracker;
   bool hasXTracker;
 
@@ -112,7 +106,6 @@ private:
   OdometryConfig odomConfigs;
 
   bool hasSecondIMU;
-  bool justResetPos;
 
   motor* leftEncoder;
   motor* rightEncoder;
@@ -124,11 +117,10 @@ private:
   double lastIMU2     = 0;
   double lastYPos     = 0;   // Y accumulation baseline (raw deg); advances only when Y accumulates
   double lastXPos     = 0;   // X accumulation baseline (raw deg); advances only when X accumulates
+  uint32_t lastYStamp = 0;   // publish clock of the device feeding each axis, in the DEVICE's own ms
+  uint32_t lastXStamp = 0;
   double lastLeftPos  = 0;
   double lastRightPos = 0;
-  double lastVRefH = 0;
-
-  VelocityHistory ωHistory;
 
   // Heading change (deg) banked since the last Y accumulation. Half re-centers the Y step on its window midpoint; the full swing feeds velocity and arc radius.
   double dhAccumDeg = 0;
@@ -136,17 +128,18 @@ private:
 
   uint64_t lastTrackTime = 0;
 
-  double lastArcRadius = 1e9;   // cached from the most recent Y accumulation
 
   double resolveHeading(double dIMU1, double dIMU2, double dLDeg, double dRDeg);
   double motorDegsToInches(double deg);
   double trackerDegsToInches(double deg, double diameter);
-  double motorTickDegrees();   // drive-encoder resolution (deg/tick) from the gear cartridge
+  double yRawDeltaDeg();       // raw rotation since the last accumulation, BEFORE scaling
+  double xRawDeltaDeg();
   double yEncoderFullScale();  // what the vertical encoder reads at free speed, in its own units/s
   double yRawPosition();       // current raw Y reading (tracker deg, or avg drive-encoder deg)
   double xRawPosition();       // current raw X reading (tracker deg, or 0 with no X tracker)
 };
 
+extern OdometryConfig odometryConfig;
 extern Odometry chassis;
 
 int odometryTask();

@@ -5,7 +5,8 @@
 //   src/ramsete/util/profile.cpp         → createTrajectory: the 2D motion profile
 //   src/ramsete/util/trajectoryUtils.cpp      → the baked schedule + sampleTrajectory
 //   src/ramsete/util/ramseteController.cpp → the tracking law and the adaptive clock
-//   src/ramsete/velocityController.cpp → one channel of the velocity layer
+//   src/ramsete/util/boomerangToUtils.cpp  → the path ramsete.boomerangTo drives
+//   src/ramsete/velocityController/velocityController.cpp → one channel of the velocity layer
 //
 // The library reads its constants off the global `ramsete` object and the robot
 // pose off the global `chassis`; here both are arguments, because the sandbox
@@ -123,7 +124,7 @@ export function bezierLength(s: BezierSegment, samples = 50): number {
 // trajectory — the baked schedule, and how to read it.
 // =========================================================================
 
-/** One baked row. Rows sit ~2 inches of arc apart. */
+/** One baked row. Rows sit PathSettings.dt apart on the clock (10 ms by default). */
 export interface TrajPoint {
   t: number; // seconds since the trajectory started
   x: number;
@@ -133,9 +134,18 @@ export interface TrajPoint {
   omega: number; // deg/s, = |v| · curvature
 }
 
-/** The schedule itself: the rows in order. One TrajPoint is one INSTANT of it, so the trajectory
- *  is the whole array, not any single element — this is the name to hold one in. */
-export type Trajectory = TrajPoint[];
+/**
+ * The schedule itself: the rows in order, plus the two follow-time settings the C++ struct carries
+ * beside them. The C++ `Trajectory` wraps a vector and forwards its accessors so it reads like the
+ * vector it mostly is; here the rows ARE the array and the two settings ride on it as properties,
+ * which keeps every `traj.length` / `traj[i]` reader unchanged.
+ */
+export type Trajectory = TrajPoint[] & {
+  /** in — carried from the PathSettings it was baked with */
+  holdDistance: number;
+  /** in — the last stretch is a straight run the follower drives like driveForward. 0 = off. */
+  straightTail: number;
+};
 
 /** The reference state at one instant: a row interpolated to the current clock. */
 export interface TrajState {
@@ -146,8 +156,33 @@ export interface TrajState {
   omega: number;
 }
 
-export function trajectoryDuration(traj: Trajectory): number {
+export function trajectoryDuration(traj: readonly TrajPoint[]): number {
   return traj.length ? traj[traj.length - 1].t : 0;
+}
+
+/**
+ * The clock time at which the last `tail` inches of a schedule begin (trajectoryUtils.cpp). The arc
+ * is walked back along the ROWS, never taken as a distance to the last one, and the answer is never
+ * earlier than the profile's fastest row — so the handoff always lands on the braking side. -1 when
+ * there is no usable handoff.
+ */
+export function trajectoryTailStart(traj: readonly TrajPoint[], tail: number): number {
+  if (tail <= 0 || traj.length < 2) return -1;
+
+  let start = traj.length - 1;
+  let arc = 0;
+  while (start > 0 && arc < tail) {
+    arc += Math.hypot(traj[start].x - traj[start - 1].x, traj[start].y - traj[start - 1].y);
+    start--;
+  }
+
+  let peak = 0;
+  for (let i = 1; i < traj.length; i++) {
+    if (Math.abs(traj[i].v) > Math.abs(traj[peak].v)) peak = i;
+  }
+  if (peak > start) start = peak;
+
+  return start + 1 < traj.length ? traj[start].t : -1;
 }
 
 /**
@@ -155,7 +190,7 @@ export function trajectoryDuration(traj: Trajectory): number {
  * Heading interpolates along the WRAPPED difference so a row pair straddling
  * ±180° doesn't spin the reference the long way around.
  */
-export function sampleTrajectory(traj: Trajectory, t: number): TrajState {
+export function sampleTrajectory(traj: readonly TrajPoint[], t: number): TrajState {
   const empty: TrajState = { x: 0, y: 0, heading: 0, v: 0, omega: 0 };
   if (!traj.length) return empty;
   const asState = (p: TrajPoint): TrajState => ({ x: p.x, y: p.y, heading: p.heading, v: p.v, omega: p.omega });
@@ -186,35 +221,32 @@ export function sampleTrajectory(traj: Trajectory, t: number): TrajState {
 // profile — three velocity ceilings, two passes, one integration.
 // =========================================================================
 
-/** PathSettings (util/profile.h). -1 means "fall back to the chassis limit". */
+/**
+ * PathSettings (util/profile.h) — what ONE ROUTE authors. -1 means "fall back to the chassis limit".
+ * trackwidth, velMargin, torqueSlope and torqueFloor used to sit here; they are chassis facts, not
+ * route choices, so they live on RamseteConfig now.
+ */
 export interface PathSettings {
   maxVel: number;
   maxAccel: number;
   maxDecel: number;
-  trackwidth: number;
-  velMargin: number;
-  startSpeed: number;
-  endSpeed: number;
+  startVel: number;
+  endVel: number;
   /** MILLISECONDS of schedule between output rows — a clock, not a distance. -1 = ramsete.sampleRate. */
   dt: number;
-  torqueSlope: number;
-  torqueFloor: number;
-  /** in — inside this of the last row the follower parks on moveTo's law. 0 = never. */
-  finalDistance: number;
+  /** in — once the REFERENCE has this much schedule left, the follower parks like moveTo's close
+   *  stage. 0 = never. Ignored on a hot exit. */
+  holdDistance: number;
 }
 
 export const DEFAULT_SPEEDS: PathSettings = {
   maxVel: -1,
   maxAccel: -1,
   maxDecel: -1,
-  trackwidth: -1,
-  velMargin: 0.9,
-  startSpeed: 0,
-  endSpeed: 0,
+  startVel: 0,
+  endVel: 0,
   dt: -1,
-  torqueSlope: 0.8,
-  torqueFloor: 0.15,
-  finalDistance: 6
+  holdDistance: 3
 };
 
 /** The `Ramsete` struct's constants (config.cpp fills these in setRamseteSettings). */
@@ -224,21 +256,36 @@ export interface RamseteConfig {
   maxAccel: number;
   /** ms between baked rows, not a frequency. PathSettings.dt overrides it per route. */
   sampleRate: number;
+  /** fraction of maxVel the profile's ceilings may ask for; the rest is headroom for the feedback terms */
+  velMargin: number;
+  /** tau(f) = max(torqueFloor, 1 - torqueSlope·f), f = fraction of free speed */
+  torqueSlope: number;
+  torqueFloor: number;
   b: number;
   zeta: number;
   vMinGain: number;
   clockCoupling: number;
+  /** ms of schedule left before the settle / line-cross exits are armed */
+  exitWindow: number;
 }
 
+// config.cpp's setRamseteSettings() values. The trajectory generator bakes its preview with
+// these and nothing else, so they have to match the brain or the planned times are fiction.
 export const DEFAULT_RAMSETE: RamseteConfig = {
-  trackwidth: 13.5,
-  maxVel: 55,
-  maxAccel: 90,
+  // config.cpp reads this off odometryConfig.trackwidth (coreConfigs.cpp); the sandbox derives its
+  // own from the robot's width instead, so this default is only what an un-knobbed caller gets.
+  trackwidth: 11.5,
+  maxVel: 68.8,
+  maxAccel: 526,
   sampleRate: 10,
-  b: 0.03,
+  velMargin: 0.8,
+  torqueSlope: 0.8,
+  torqueFloor: 0.15,
+  b: 0.02,
   zeta: 0.4,
   vMinGain: 4,
-  clockCoupling: 6
+  clockCoupling: 100,
+  exitWindow: 2000
 };
 
 // Below this speed the cruise branch of the time integration would divide by
@@ -287,8 +334,8 @@ function arcSpacedParams(seg: BezierSegment, count: number): number[] {
 }
 
 /** Fraction of the motor's torque still available at this fraction of free speed. */
-function torqueFraction(speedFraction: number, cfg: PathSettings): number {
-  return Math.max(1 - cfg.torqueSlope * Math.abs(speedFraction), cfg.torqueFloor);
+function torqueFraction(speedFraction: number, rc: RamseteConfig): number {
+  return Math.max(1 - rc.torqueSlope * Math.abs(speedFraction), rc.torqueFloor);
 }
 
 /** -1 fields fall back to the chassis's own limits. */
@@ -297,7 +344,6 @@ export function resolveSpeeds(cfg: Partial<PathSettings>, rc: RamseteConfig): Pa
   if (out.maxVel < 0) out.maxVel = rc.maxVel;
   if (out.maxAccel < 0) out.maxAccel = rc.maxAccel;
   if (out.maxDecel < 0) out.maxDecel = out.maxAccel;
-  if (out.trackwidth < 0) out.trackwidth = rc.trackwidth;
   if (out.dt < 0) out.dt = rc.sampleRate;
   return out;
 }
@@ -318,18 +364,22 @@ function passArcStep(cfg: PathSettings): number {
 }
 
 /** Ceilings 1 and 2, evaluated at one sample. */
-function speedCeiling(curvature: number, seg: BezierSegment, cfg: PathSettings): number {
-  let top = cfg.maxVel * cfg.velMargin;
+function speedCeiling(curvature: number, seg: BezierSegment, cfg: PathSettings, rc: RamseteConfig): number {
+  // Outer-wheel saturation. The margin comes off the CHASSIS's free speed, because that is the
+  // wall the outer wheel actually hits — a route that asks for 60 has not made the robot slower.
+  const bend = Math.abs(curvature);
+  let top = (rc.maxVel * rc.velMargin) / (1 + (bend * rc.trackwidth) / 2);
+
+  // The authored ceilings, route then segment. Flat caps on the centre's speed, so no margin and
+  // no curvature discount: the author already said the number they wanted.
+  top = Math.min(top, cfg.maxVel);
 
   if ((seg.maxVel ?? -1) > 0) top = Math.min(top, seg.maxVel as number);
-
-  const bend = Math.abs(curvature);
-  top = Math.min(top, (cfg.maxVel * cfg.velMargin) / (1 + (bend * cfg.trackwidth) / 2));
 
   return top;
 }
 
-function sampleSpline(path: BezierSegment[], cfg: PathSettings): ProfileSample[] {
+function sampleSpline(path: BezierSegment[], cfg: PathSettings, rc: RamseteConfig): ProfileSample[] {
   const samples: ProfileSample[] = [];
 
   for (let i = 0; i < path.length; i++) {
@@ -353,7 +403,7 @@ function sampleSpline(path: BezierSegment[], cfg: PathSettings): ProfileSample[]
         heading: bezierHeading(seg, t) + (seg.reversed ? 180 : 0),
         curvature,
         accel: (seg.maxAccel ?? -1) > 0 ? (seg.maxAccel as number) : cfg.maxAccel,
-        ceiling: speedCeiling(curvature, seg, cfg),
+        ceiling: speedCeiling(curvature, seg, cfg, rc),
         reversed: !!seg.reversed,
         step: j === 0 ? 0 : stride
       });
@@ -406,10 +456,10 @@ function blendArc(a: TrajPoint, b: TrajPoint, t: number): TrajPoint {
  * rows there share a timestamp and carry the direction flip and the curvature step, and at a cusp
  * that instant is the only place v is 0.
  */
-function resampleByTime(arc: Trajectory, dtSeconds: number): Trajectory {
+function resampleByTime(arc: TrajPoint[], dtSeconds: number): TrajPoint[] {
   if (arc.length < 2 || dtSeconds < 1e-6) return arc;
 
-  const out: Trajectory = [];
+  const out: TrajPoint[] = [];
 
   let start = 0;
   while (start + 1 < arc.length) {
@@ -436,25 +486,34 @@ function resampleByTime(arc: Trajectory, dtSeconds: number): Trajectory {
   return out;
 }
 
-/** Bakes a spline into a schedule (profile.cpp createTrajectory). */
+/**
+ * Bakes a spline into a schedule (profile.cpp createTrajectory). Argument order mirrors the C++
+ * `createTrajectory(path, backward, pathSettings)`; `rc` is this port's extra, since the sandbox
+ * runs many simulated robots and cannot read one global `ramsete`. The C++ also carries a
+ * forward-only `createTrajectory(path, pathSettings)` overload, which exists purely because C++
+ * fills default arguments from the right — TypeScript needs no equivalent.
+ */
 export function createTrajectory(
   path: BezierSegment[],
+  backward: boolean,
   pathSettings: Partial<PathSettings>,
-  rc: RamseteConfig,
-  backward = false
+  rc: RamseteConfig
 ): Trajectory {
-  const traj: Trajectory = [];
-  if (!path.length) return traj;
+  const cfg = resolveSpeeds(pathSettings, rc);
+  const wrap = (rows: TrajPoint[]): Trajectory =>
+    Object.assign(rows, { holdDistance: cfg.holdDistance, straightTail: 0 });
 
-  // The global drive direction is read HERE, at bake time — a schedule pre-baked in initialize()
-  // carries whatever `backward` was then. It XORs with a segment's own .reversed, so a path that
+  const traj: TrajPoint[] = [];
+  if (!path.length) return wrap(traj);
+
+  // `backward` is createTrajectory's own ARGUMENT, not the global: a schedule baked in initialize()
+  // carries whatever the caller passed. It XORs with a segment's own .reversed, so a path that
   // already changes direction partway keeps its cusp.
   const resolved = backward ? path.map((seg) => ({ ...seg, reversed: !seg.reversed })) : path;
-  const cfg = resolveSpeeds(pathSettings, rc);
-  const samples = sampleSpline(resolved, cfg);
+  const samples = sampleSpline(resolved, cfg, rc);
 
   const count = samples.length;
-  if (count < 2) return traj;
+  if (count < 2) return wrap(traj);
 
   const step = new Array<number>(count).fill(0);
   for (let i = 1; i < count; i++) step[i] = samples[i].step;
@@ -462,15 +521,15 @@ export function createTrajectory(
   // Ceiling 3, forward: how fast can I be here given how fast I was there, and
   // given how much torque the motors still have at that speed.
   const speed = new Array<number>(count).fill(0);
-  speed[0] = Math.min(cfg.startSpeed, samples[0].ceiling);
+  speed[0] = Math.min(cfg.startVel, samples[0].ceiling);
   for (let i = 1; i < count; i++) {
-    const accel = samples[i].accel * torqueFraction(speed[i - 1] / Math.max(cfg.maxVel, 1e-6), cfg);
+    const accel = samples[i].accel * torqueFraction(speed[i - 1] / Math.max(rc.maxVel, 1e-6), rc);
     const grown = Math.sqrt(speed[i - 1] * speed[i - 1] + 2 * accel * step[i]);
     speed[i] = Math.min(samples[i].ceiling, grown);
   }
 
   // Ceiling 3, backward: every decel ramp in the final profile comes from this.
-  const finalSpeed = Math.min(cfg.endSpeed, samples[count - 1].ceiling);
+  const finalSpeed = Math.min(cfg.endVel, samples[count - 1].ceiling);
   speed[count - 1] = Math.min(speed[count - 1], finalSpeed);
   for (let i = count - 2; i >= 0; i--) {
     const braked = Math.sqrt(speed[i + 1] * speed[i + 1] + 2 * cfg.maxDecel * step[i + 1]);
@@ -497,13 +556,62 @@ export function createTrajectory(
       omega: speed[i] * samples[i].curvature * R2D
     });
   }
-  return resampleByTime(traj, cfg.dt / 1000);
+  return wrap(resampleByTime(traj, cfg.dt / 1000));
+}
+
+// =========================================================================
+// boomerangToUtils — the path behind ramsete.boomerangTo. Pure geometry.
+// =========================================================================
+
+/**
+ * A cubic from the robot to (x, y), plus a straight run onto the target whenever `padding` asks for
+ * one. startHeading is the direction of TRAVEL (the caller adds 180 on a backward move); endHeading
+ * is used exactly as given. The end handle sits handleLength2 BEHIND the padded end along
+ * endHeading, so the robot arrives travelling that way.
+ */
+export function boomerangToPath(
+  robotX: number,
+  robotY: number,
+  startHeading: number,
+  x: number,
+  y: number,
+  endHeading: number,
+  handleLength1: number,
+  handleLength2: number,
+  padding = 0
+): BezierSegment[] {
+  const sh = startHeading * D2R;
+  const ex = Math.sin(endHeading * D2R);
+  const ey = Math.cos(endHeading * D2R);
+
+  const px = x - padding * ex;
+  const py = y - padding * ey;
+
+  const curve: BezierSegment = {
+    a: { x: robotX, y: robotY },
+    b: { x: robotX + handleLength1 * Math.sin(sh), y: robotY + handleLength1 * Math.cos(sh) },
+    c: { x: px - handleLength2 * ex, y: py - handleLength2 * ey },
+    d: { x: px, y: py }
+  };
+
+  if (padding <= 0) return [curve];
+
+  // Handles on the thirds: evenly spaced control points ARE the line, so the tail carries zero
+  // curvature and a tangent that never degenerates.
+  const line: BezierSegment = {
+    a: { x: px, y: py },
+    b: { x: px + (padding / 3) * ex, y: py + (padding / 3) * ey },
+    c: { x: px + ((padding * 2) / 3) * ex, y: py + ((padding * 2) / 3) * ey },
+    d: { x, y }
+  };
+
+  return [curve, line];
 }
 
 // =========================================================================
 // ramseteController — the tracking law and the adaptive clock.
 //
-// sim.ts's runTrajectory calls the five functions below every tick
+// sim.ts's followSchedule calls the five functions below every tick
 // (error/gain/clockRate/targetV/targetOmega), against a PERFECT actuator —
 // see that function's own doc comment. VelocityController further down is
 // still unreferenced: a perfect actuator has no velocity loop to run. Keep

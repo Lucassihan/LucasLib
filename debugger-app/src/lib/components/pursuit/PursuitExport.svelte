@@ -2,7 +2,7 @@
   // Right panel — the baked speed profile over arc length (interactive: hover
   // to read (s, v), click/drag to scrub the field playhead), then the paste-ready
   // LucasLib snippet (the BezierSegment[] + the ramsete.trajectory call).
-  import { pursuit, viewOpts, playback, getPlan, exportCpp, speedColor, speedRange, planDuration } from '$lib/stores/pursuit.svelte';
+  import { pursuit, viewOpts, playback, getPlan, exportCpp, speedColor, speedRange, planDuration, routeMaxVel } from '$lib/stores/pursuit.svelte';
   import PursuitFiles from './PursuitFiles.svelte';
 
   const plan = $derived(getPlan());
@@ -13,7 +13,7 @@
   type ViewUnit = 'in/s' | 'ft/s' | '%';
   function fmtSpeed(v: number): string {
     if (viewOpts.unit === 'ft/s') return (v / 12).toFixed(1) + ' ft/s';
-    if (viewOpts.unit === '%') return Math.round((v / Math.max(1, pursuit.params.maxVel)) * 100) + '%';
+    if (viewOpts.unit === '%') return Math.round((v / Math.max(1, routeMaxVel)) * 100) + '%';
     return v.toFixed(0) + ' in/s';
   }
 
@@ -63,7 +63,7 @@
   const VH = 30;
   const stripPts = $derived.by(() => {
     if (plan.points.length < 2 || plan.total < 1e-6) return [] as { x: number; y: number; color: string }[];
-    const vmax = Math.max(1, pursuit.params.maxVel);
+    const vmax = Math.max(1, routeMaxVel);
     const { lo, hi } = speedRange(plan.points, vmax);
     return plan.points.map((p) => ({
       x: (p.s / plan.total) * VW,
@@ -156,7 +156,7 @@
         if (esc.trim().startsWith('//')) return `<span class="tk-c">${esc}</span>`;
         return esc
           .replace(/\b(static|const)\b/g, '<span class="tk-k">$1</span>')
-          .replace(/\b(std|vector|BezierSegment)\b/g, '<span class="tk-t">$1</span>')
+          .replace(/\b(std|vector|BezierSegment|Trajectory)\b/g, '<span class="tk-t">$1</span>')
           .replace(/\b(ramsete\.trajectory|createTrajectory)\b/g, '<span class="tk-f">$1</span>')
           .replace(NUM_RE, '$1<span class="tk-n">$2</span>');
       })

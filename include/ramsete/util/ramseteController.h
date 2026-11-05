@@ -54,14 +54,12 @@ struct Ramsete {
     double maxAccel;        // in/s² — the profile's acceleration budget
     double sampleRate;      // MS between baked rows, not a frequency; PathSettings.dt overrides it per route
 
-    // --- smoothing on the measurement the turn channel reads back ---
-    // chassis.ω is one interval of heading difference, and the heading arrives in bursts, so a
-    // single reading is noisy enough to move the drive a volt once the turn channel's kP is on top
-    // of it. There is no matching knob for chassis.v: it comes off the vertical encoder now, and
-    // the estimator schedules its own smoothing from measured acceleration.
-    // Samples run 1..5; 1 is the same as off. Costs (samples-1)/2 cycles of delay.
-    bool   smoothω;
-    int    smoothedωSamples;
+    // Fraction of maxVel the profile's ceilings may ask for; the rest is headroom for the feedback terms, since a saturated outer wheel is an open loop.
+    double velMargin;       // 0.9 is the shipped starting point; raise toward 1.0 only once the feedback is measured not to saturate
+
+    // Normalized motor torque still available at a fraction f of free speed: tau(f) = max(torqueFloor, 1 - torqueSlope·f).
+    double torqueSlope;
+    double torqueFloor;
 
     // --- the law ---
     double b;               // stiffness, 1/in²
@@ -71,15 +69,11 @@ struct Ramsete {
     // --- the clock ---
     double clockCoupling;   // how hard a speed shortfall brakes the clock
 
-    // --- output slew ---
-    // A rate cap on the COMMAND, applied after the law and ahead of the velocity layer. The
-    // profile's maxAccel shapes the schedule; these bound how fast the law's feedback terms are
-    // allowed to move on top of it, so a catch-up spike reaches the drivetrain as a ramp. Real
-    // units, not per-tick deltas. 0 leaves that half uncapped.
-    double vMaxAccelRate;   // in/s²  — commanded v, magnitude growing
-    double vMaxDecelRate;   // in/s²  — commanded v, magnitude shrinking
-    double ωMaxAccelRate;   // deg/s² — commanded ω, magnitude growing
-    double ωMaxDecelRate;   // deg/s² — commanded ω, magnitude shrinking
+    // Arrival exits (settle, line cross) only count once the reference is this close to the last
+    // row, in ms of schedule. Before that the robot cannot have arrived, whatever the exit
+    // conditions say — a route that passes near its own finish would otherwise end on the flyby.
+    // The timeout is the safety bound and is never held back: a braked clock may never get there.
+    double exitWindow;      // ms
 
     // --- moveTo ---
     double kLat;            // 1/in — cross-track coupling. Not b's equal: this multiplies drivePID's volts, b multiplies in/s. Tuned separately.
@@ -114,7 +108,7 @@ struct Ramsete {
     double moveToTurn(const MoveToError& e, double drivePower);
 
     // Point chase on the lyapunov law — RAMSETE with a stopped reference. Honors the global `backward`, and runs on drivePID/headingPID in VOLTS rather than the velocity layer, which is why its gains sit with the pose movements'.
-    void moveTo(double x, double y, LateralExitConditions ec = {});
+    void moveTo(double x, double y, LateralExitCondition ec = {});
 
     // ------------------------------------------------------------ trajectory ---
 
@@ -122,11 +116,11 @@ struct Ramsete {
     // route can be built once — createTrajectory(path) in initialize(), kept in a
     // Trajectory — and then driven as often as you like for the cost of the drive alone.
     // Ends when the reference clock passes the last row, with the exit conditions as the safety
-    // bound, so a baked endSpeed leaves the motors running for the next movement to catch — unless
-    // the schedule's own finalDistance hands the last inches to the point chase first, which is the
-    // only half of this that can settle. Direction is baked in too.
+    // bound, so a baked endVel leaves the motors running for the next movement to catch — unless
+    // the schedule's own holdDistance hands the last inches to a heading hold + drivePID first,
+    // which is the only half of this that can settle. Direction is baked in too.
     void trajectory(const Trajectory& trajectory,
-                    LateralExitConditions ec = {});
+                    LateralExitCondition ec = {});
 
     // ------------------------------------------------------------ boomerangTo ---
 
@@ -140,7 +134,7 @@ struct Ramsete {
     void boomerangTo(double x, double y, double heading,
                      double handleLength1, double handleLength2, double padding = 0,
                      PathSettings pathSettings = {},
-                     LateralExitConditions ec = {});
+                     LateralExitCondition ec = {});
 };
 
 extern Ramsete ramsete;

@@ -3,7 +3,7 @@
 // seeded with sample autons on first run). loadTrace() records new imports
 // into the library too.
 
-import { parseTrace, stripMarkers } from '$lib/trace/parse';
+import { parseTrace, isolateTrace } from '$lib/trace/parse';
 import type { Trace, Tick, Movement } from '$lib/trace/types';
 import { library, addAuton, setActive, getAuton } from '$lib/stores/library.svelte';
 
@@ -35,7 +35,7 @@ export const traceState = $state<{
 export function loadTrace(text: string, fallbackName = 'imported') {
   // Strip on-robot console markers up front so the library stores clean text
   // (name extraction, stats, and re-parse all work on the bare trace).
-  const entry = addAuton(stripMarkers(text), fallbackName);
+  const entry = addAuton(isolateTrace(text), fallbackName);
   traceState.trace = parseTrace(entry.text);
   traceState.time = 0;
   traceState.playing = false;

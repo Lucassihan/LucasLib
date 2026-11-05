@@ -1,142 +1,112 @@
 <script lang="ts">
-  // Left column replacement for SandboxParams, active whenever the caret sits
-  // on a trajectory call or the std::vector<BezierSegment> it
-  // references (see +page.svelte). Reproduces the Trajectory Generator's own
-  // left column (PursuitParams.svelte) — Path / Transform / Speed plan — over
-  // the sandbox's own BezierSegment[] model. The route text stays the single
-  // source of truth: every button here calls a store helper that rewrites
-  // sandbox.code, then re-derives from the fresh parse.
+  // Left column replacement for SandboxParams while the caret sits on a path, the Trajectory
+  // baked from it, or the ramsete.trajectory call that drives it (see +page.svelte). It is the
+  // Trajectory Generator's own left column (PursuitParams.svelte) — snap toolbar, Path, Transform,
+  // the per-anchor editor — running the generator's edits on the path in the route text through
+  // the store's path helpers, which rewrite sandbox.code.
   import {
     sandbox,
     getRoute,
     activePathDecl,
-    segsFromPathDecl,
+    pathAnchors,
     pathAddAnchor,
     pathInsertMidpoint,
     pathDeleteAnchor,
+    pathEditAnchor,
+    pathSetSegmentCap,
+    pathSetSegmentStop,
     pathMirror,
     pathReverse,
-    createSplineFor,
-    anchorInfo,
-    moveAnchor,
-    setAnchorDir,
-    setAnchorHandle,
-    setAnchorMaxVel,
-    pushUndo,
-    type MirrorAxis
+    pathStartAtRobot,
+    pathStartInfo,
+    trajPathName,
+    createSplineFor
   } from '$lib/stores/sandbox.svelte';
+  import { viewOpts } from '$lib/stores/pursuit.svelte';
+  import { pathSegments, type MirrorAxis } from '$lib/trajectory/anchors';
   import { bezierLength } from '$lib/sandbox/ramsete';
   import SliderRow from './SliderRow.svelte';
   import CoordField from '../pursuit/CoordField.svelte';
-  import type { CallStmt } from '$lib/sandbox/parse';
 
   const route = $derived(getRoute());
   const selIdx = $derived(sandbox.selected);
   const selStmt = $derived(selIdx !== null ? (route.parsed.stmts[selIdx] ?? null) : null);
   const decl = $derived(activePathDecl());
+  const name = $derived(decl?.name ?? '');
+  const anchors = $derived(decl ? pathAnchors(decl) : []);
+  const sel = $derived(sandbox.selectedAnchor !== null ? (anchors[sandbox.selectedAnchor] ?? null) : null);
+  const totalLength = $derived(pathSegments(anchors).reduce((sum, s) => sum + bezierLength(s), 0));
 
-  // ramsete.trajectory(path) is selected but `path` has no declaration yet —
-  // the entry point for the whole feature (see createSplineFor's own doc).
-  const createCall = $derived.by((): CallStmt | null => {
-    if (decl) return null;
-    return selStmt?.kind === 'call' && selStmt.fn === 'ramsete.trajectory' ? selStmt : null;
-  });
+  // The statement names a path that isn't declared yet — Create spline seeds it.
   const createName = $derived.by(() => {
-    const a0 = createCall?.args[0];
-    return a0?.kind === 'ident' ? a0.name : null;
+    if (decl || !selStmt) return null;
+    if (selStmt.kind === 'call' && selStmt.fn === 'ramsete.trajectory' && selStmt.args[0]?.kind === 'ident') {
+      const a0 = selStmt.args[0];
+      if (!route.parsed.trajs[a0.name]) return a0.name;
+    }
+    return trajPathName(route.parsed, selStmt);
   });
 
-  const segs = $derived(decl ? segsFromPathDecl(decl) : []);
-  const anchorCount = $derived(segs.length + 1);
-  const totalLength = $derived(segs.reduce((sum, s) => sum + bezierLength(s), 0));
-
-  // POINTS: the actual baked schedule's row count, from whichever
-  // trajectory call on this path has been simulated — the exact same
-  // rows the field's speed-coloured polyline draws. Falls back to an estimate
-  // off the dt knob when the path isn't wired to a call yet (or that call baked
-  // fewer than 2 rows and produced no segment). Rows land on a CLOCK now, so the
-  // estimate is the route's duration at its own ceiling, not a length over a stride.
+  // POINTS: the baked schedule's row count, from the ramsete.trajectory that drives this path.
   const pointCount = $derived.by(() => {
     if (!decl) return 0;
-    for (let i = 0; i < route.parsed.stmts.length; i++) {
-      const s = route.parsed.stmts[i];
-      if (s.kind === 'call' && s.fn === 'ramsete.trajectory') {
-        const a0 = s.args[0];
-        if (a0?.kind === 'ident' && a0.name === decl.name) {
-          const found = route.sim.segments.find((se) => se.stmtIndex === i);
-          if (found?.traj) return found.traj.rows.length;
-        }
-      }
+    for (const seg of route.sim.segments) {
+      if (seg.fn === 'ramsete.trajectory' && seg.traj?.pathName === decl.name) return seg.traj.rows.length;
     }
-    const cruise = Math.max(1, sandbox.knobs.rsMaxVel * sandbox.knobs.rsVelMargin);
-    return Math.max(1, Math.ceil((totalLength / cruise) * 1000 / Math.max(1, sandbox.knobs.rsDt)));
+    return 0;
   });
+
+  // How far the first anchor sits from the robot when this path starts.
+  const start = $derived(decl ? pathStartInfo(decl.name) : null);
+  const startGap = $derived(start && anchors[0] ? Math.hypot(anchors[0].x - start.pose.x, anchors[0].y - start.pose.y) : 0);
+
+  const MIRRORS: { axis: MirrorAxis; label: string; title: string }[] = [
+    { axis: 'vertical', label: '↔', title: 'Mirror left ↔ right (across x = 0)' },
+    { axis: 'horizontal', label: '↕', title: 'Mirror up ↕ down (across y = 0)' },
+    { axis: 'diag', label: '⤢', title: 'Reflect across the y = x diagonal' },
+    { axis: 'antidiag', label: '⤡', title: 'Reflect across the y = −x diagonal' },
+    { axis: 'rotate', label: '180°', title: 'Rotate 180° about the field centre' }
+  ];
+
+  const SNAPS = [
+    { v: 0, l: 'Off' },
+    { v: 24, l: '24″' },
+    { v: 12, l: '12″' },
+    { v: 6, l: '6″' }
+  ];
+  const ANGLE_SNAPS = [
+    { v: 0, l: 'Off' },
+    { v: 15, l: '15°' },
+    { v: 45, l: '45°' },
+    { v: 90, l: '90°' }
+  ];
 
   const fmt = (v: number, d = 1) => {
     let s = v.toFixed(d);
     if (s.includes('.')) s = s.replace(/0+$/, '').replace(/\.$/, '');
     return s || '0';
   };
-
-  const MIRRORS: { axis: MirrorAxis; label: string; title: string }[] = [
-    { axis: 'horizontal', label: '↔', title: 'Mirror left ↔ right (x → −x)' },
-    { axis: 'vertical', label: '↕', title: 'Mirror up ↕ down (y → −y)' },
-    { axis: 'diagonal', label: '⤢', title: 'Reflect across the y = x diagonal' },
-    { axis: 'antidiagonal', label: '⤡', title: 'Reflect across the y = −x diagonal' }
-  ];
-
-  function onAdd() {
-    if (decl) pathAddAnchor(decl);
-  }
-  function onInsertMid() {
-    if (decl) pathInsertMidpoint(decl);
-  }
-  function onDelete() {
-    if (decl) pathDeleteAnchor(decl);
-  }
-  function onMirror(axis: MirrorAxis) {
-    if (decl) pathMirror(decl, axis);
-  }
-  function onRotate() {
-    if (decl) pathMirror(decl, 'rotate180');
-  }
-  function onReverse() {
-    if (decl) pathReverse(decl);
-  }
-  function onCreate() {
-    if (selIdx !== null && createCall) createSplineFor(selIdx);
-  }
-
-  // --- selected-anchor widget: PursuitParams's per-anchor editor, over the
-  // sandbox's BezierSegment[] model (see sandbox.svelte.ts's "selected-anchor
-  // widget" section for the mapping). Anchor count changes out from under a
-  // stale selection (a structural edit elsewhere) just hides the widget —
-  // anchorInfo returns null rather than throwing.
-  const anchor = $derived.by(() => {
-    if (!decl || sandbox.selectedAnchor === null) return null;
-    return anchorInfo(decl, sandbox.selectedAnchor);
-  });
-
-  function onDeleteAnchor() {
-    if (!decl || !anchor?.isJoint) return;
-    // pathDeleteAnchor merges segs[i] and segs[i+1] at joint anchor i+1, so
-    // deleting anchor k needs selectedSeg = k-1 — the same field the field's
-    // own Delete-anchor gesture (via selectedSeg) already targets.
-    sandbox.selectedSeg = anchor.index - 1;
-    pathDeleteAnchor(decl);
-    sandbox.selectedAnchor = null;
-  }
-
-  function onToggleSpeedLimit() {
-    if (!decl || !anchor) return;
-    setAnchorMaxVel(decl.name, anchor.index, anchor.maxVel >= 0 ? null : Math.round(sandbox.knobs.rsMaxVel / 2));
-  }
 </script>
 
 <div class="col">
   {#if decl}
+    <div class="toolbar">
+      <div class="snap" role="group" aria-label="Grid snap">
+        <span class="snlbl">Snap</span>
+        {#each SNAPS as s}
+          <button class="sn" class:on={viewOpts.snap === s.v} onclick={() => (viewOpts.snap = s.v)}>{s.l}</button>
+        {/each}
+      </div>
+      <div class="snap" role="group" aria-label="Handle angle snap">
+        <span class="snlbl">Angle</span>
+        {#each ANGLE_SNAPS as s}
+          <button class="sn" class:on={viewOpts.angleSnap === s.v} onclick={() => (viewOpts.angleSnap = s.v)}>{s.l}</button>
+        {/each}
+      </div>
+    </div>
+
     <section class="panel group">
-      <div class="gtitle">Path <span class="gsub">cubic bezier spline</span></div>
+      <div class="gtitle">Path <span class="gsub">{name} · cubic bezier spline</span></div>
       <div class="specgrid">
         <div class="spec">
           <span class="slbl">Points</span>
@@ -148,139 +118,87 @@
         </div>
         <div class="spec">
           <span class="slbl">Anchors</span>
-          <div class="sval-row"><span class="sval">{anchorCount}</span></div>
+          <div class="sval-row"><span class="sval">{anchors.length}</span></div>
         </div>
       </div>
       <div class="btnrow">
-        <button class="act" onclick={onAdd}>+ Add anchor</button>
-        <button class="act" onclick={onInsertMid}>Insert midpoint</button>
+        <button class="act" onclick={() => pathAddAnchor(name)}>+ Add anchor</button>
+        <button class="act" onclick={() => pathInsertMidpoint(name)}>Insert midpoint</button>
       </div>
-      <button class="act danger" disabled={segs.length <= 1} onclick={onDelete} title="Merge a joint's two segments into one">
-        Delete anchor
-      </button>
-      <div class="note">
-        Drag anchors and their tangent handles to shape the spline; double-click the curve to insert an anchor, or empty field to extend it.
-      </div>
+      {#if start && startGap > 0.1}
+        <button class="act" onclick={() => pathStartAtRobot(name)} title="Move anchor 1 onto the robot, pointing the way it drives">
+          Start at robot · {fmt(startGap)}″ off
+        </button>
+      {/if}
+      <div class="note">Drag anchors + their gold tangent handles to shape the spline. Double-click the curve to insert an anchor, double-click empty field to extend.</div>
     </section>
-
-    <!-- Selected-anchor widget — PursuitParams.svelte's own per-anchor editor
-         (Anchor N: X/Y/Dir tiles, handle sliders, Limit speed here / Delete
-         anchor), ported onto one anchor of the
-         BezierSegment[] model instead of pursuit's Anchor[]. Only shows once
-         a control point of kind a/d has been clicked on the field. -->
-    {#if anchor}
-      {@const d = decl}
-      {@const a = anchor}
-      <section class="panel group">
-        <div class="gtitle">
-          Anchor {a.index + 1} <span class="gsub">{a.isFirst ? 'start pose' : a.isLast ? 'end pose' : 'via'}</span>
-        </div>
-        <div class="coordgrid">
-          <!-- moveAnchor stays push-free in the store (it's shared with the field's
-               own control-point drag, which needs the dragDirty single-push
-               treatment instead) — so the X/Y tiles push their own undo step here,
-               sharing one coalesce key so editing X then Y in one sitting collapses
-               into a single ⌘Z (Feature 3). setAnchorDir pushes internally since
-               it's never drag-driven. -->
-          <CoordField
-            label="X"
-            value={a.x}
-            unit="in"
-            onchange={(v) => {
-              pushUndo('anchorPos:' + d.name + ':' + a.index);
-              moveAnchor(d.name, a.index, v, a.y);
-            }}
-          />
-          <CoordField
-            label="Y"
-            value={a.y}
-            unit="in"
-            onchange={(v) => {
-              pushUndo('anchorPos:' + d.name + ':' + a.index);
-              moveAnchor(d.name, a.index, a.x, v);
-            }}
-          />
-          <CoordField label="Dir" value={a.dir} unit="°" decimals={0} onchange={(v) => setAnchorDir(d.name, a.index, v)} />
-        </div>
-        {#if a.handleIn !== null}
-          <SliderRow label="Handle in" value={a.handleIn} min={3} max={60} step={1} unit="in" onchange={(v) => setAnchorHandle(d.name, a.index, 'in', v)} />
-        {/if}
-        {#if a.handleOut !== null}
-          <SliderRow label="Handle out" value={a.handleOut} min={3} max={60} step={1} unit="in" onchange={(v) => setAnchorHandle(d.name, a.index, 'out', v)} />
-        {/if}
-        <button
-          class="act"
-          class:tgl-on={a.maxVel >= 0}
-          onclick={onToggleSpeedLimit}
-          title="Cap the baked schedule's speed on the segment this anchor starts"
-        >
-          {a.maxVel >= 0 ? `Speed cap ${fmt(a.maxVel)} in/s` : 'Limit speed here'}
-        </button>
-        {#if a.maxVel >= 0}
-          <SliderRow
-            label="Speed cap"
-            value={a.maxVel}
-            min={0}
-            max={sandbox.knobs.rsMaxVel}
-            step={1}
-            unit="in/s"
-            onchange={(v) => setAnchorMaxVel(d.name, a.index, v)}
-          />
-          <div class="note">
-            Sets <span class="mono2">.maxVel</span> on segment {Math.min(a.index, segs.length - 1) + 1} — the piece this anchor starts. There's no
-            per-anchor speed in the library, only this per-segment ceiling (createTrajectory's speedCeiling).
-          </div>
-        {/if}
-        <button
-          class="act danger"
-          disabled={!a.isJoint}
-          onclick={onDeleteAnchor}
-          title={a.isJoint ? "Merge this joint's two segments into one" : 'Endpoints have no joint to remove'}
-        >
-          Delete anchor
-        </button>
-      </section>
-    {/if}
 
     <section class="panel group">
       <div class="gtitle">Transform <span class="gsub">mirror · reverse</span></div>
       <div class="mirrorrow">
         {#each MIRRORS as m (m.axis)}
-          <button class="mir" title={m.title} onclick={() => onMirror(m.axis)}>{m.label}</button>
+          <button class="mir" title={m.title} onclick={() => pathMirror(name, m.axis)}>{m.label}</button>
         {/each}
-        <button class="mir" title="Rotate 180° about the field centre" onclick={onRotate}>180°</button>
       </div>
-      <button class="act" onclick={onReverse}>⇄ Reverse direction</button>
-      <div class="note">
-        Mirror/rotate for the other alliance or side of a symmetric field; reverse flips the segment order without touching each segment's own
-        <span class="mono2">.reversed</span> flag.
-      </div>
+      <button class="act" onclick={() => pathReverse(name)}>⇄ Reverse direction</button>
     </section>
 
-    <section class="panel group">
-      <div class="gtitle">Speed plan <span class="gsub">baked by createTrajectory</span></div>
-      <SliderRow label="Max speed" min={5} max={150} step={1} unit="in/s" value={sandbox.knobs.rsMaxVel} onchange={(v) => (sandbox.knobs.rsMaxVel = v)} />
-      <SliderRow label="Exit speed" min={0} max={90} step={1} unit="in/s" value={sandbox.knobs.rsEndSpeed} onchange={(v) => (sandbox.knobs.rsEndSpeed = v)} />
-      <SliderRow label="Plan accel" min={10} max={300} step={5} unit="in/s²" value={sandbox.knobs.rsMaxAccel} onchange={(v) => (sandbox.knobs.rsMaxAccel = v)} />
-      <div class="note">
-        These mirror the RAMSETE panel's own chassis knobs. A single segment's own
-        ceiling is <span class="mono2">.maxVel</span> on the segment itself.
-      </div>
-    </section>
-  {:else if createName}
+    {#if sel && sandbox.selectedAnchor !== null}
+      {@const i = sandbox.selectedAnchor}
+      <section class="panel group">
+        <div class="gtitle">Anchor {i + 1} <span class="gsub">{i === 0 ? 'start pose' : i === anchors.length - 1 ? 'end pose' : 'via'}</span></div>
+        <div class="coordgrid">
+          <CoordField label="X" value={sel.x} unit="in" onchange={(v) => pathEditAnchor(name, i, { x: v })} />
+          <CoordField label="Y" value={sel.y} unit="in" onchange={(v) => pathEditAnchor(name, i, { y: v })} />
+          <CoordField label={i === 0 ? 'Hdg' : 'Dir'} value={sel.ang} unit="°" decimals={0} onchange={(v) => pathEditAnchor(name, i, { ang: v })} />
+        </div>
+        {#if i > 0}
+          <SliderRow label="Handle in" value={sel.in} min={3} max={60} step={1} unit="in" onchange={(v) => pathEditAnchor(name, i, { in: v })} />
+        {/if}
+        {#if i < anchors.length - 1}
+          <SliderRow label="Handle out" value={sel.out} min={3} max={60} step={1} unit="in" onchange={(v) => pathEditAnchor(name, i, { out: v })} />
+        {/if}
+        {#if i < anchors.length - 1}
+          <button
+            class="act"
+            class:tgl-on={sel.segMaxVel !== undefined}
+            onclick={() => pathSetSegmentCap(name, i, sel.segMaxVel === undefined ? Math.round(sandbox.knobs.rsMaxVel / 2) : null)}
+            title="Cap BezierSegment.maxVel for the segment leaving this anchor"
+          >
+            {sel.segMaxVel === undefined ? `Cap segment ${i + 1}` : `Segment ${i + 1} ≤ ${sel.segMaxVel} in/s`}
+          </button>
+          {#if sel.segMaxVel !== undefined}
+            <SliderRow label=".maxVel" value={sel.segMaxVel} min={0} max={Math.round(sandbox.knobs.rsMaxVel)} step={1} unit="in/s" onchange={(v) => pathSetSegmentCap(name, i, v)} />
+          {/if}
+          <button
+            class="act"
+            class:tgl-on={!!sel.segStopEnd}
+            onclick={() => pathSetSegmentStop(name, i, !sel.segStopEnd)}
+            title="BezierSegment.stopEnd — force a full stop where this segment ends"
+          >
+            {sel.segStopEnd ? '⏹ Stops at segment end' : 'Stop at segment end'}
+          </button>
+          <div class="note">
+            A cap covers the whole segment. To slow only part of a curve, insert an anchor at each end of the
+            stretch — the split reproduces the curve exactly and a joint costs no speed — then cap the middle piece.
+          </div>
+        {/if}
+        <button class="act danger" disabled={anchors.length <= 2} onclick={() => pathDeleteAnchor(name, i)}>Delete anchor</button>
+      </section>
+    {/if}
+  {:else if createName && selIdx !== null}
     <section class="panel group">
       <div class="gtitle">Path <span class="gsub">cubic bezier spline</span></div>
       <div class="note">
-        This <span class="mono2">trajectory</span> call references <span class="mono2">{createName}</span>, which isn't declared above it
-        yet. Create spline seeds one quadratic segment: it starts at the robot's simulated pose at this point in the route, leaves along that
-        heading, and runs 24 inches out toward the middle of the field; drag it into shape from there.
+        <span class="mono2">{createName}</span> isn't declared yet. Create spline starts it on the robot, pointing the way it drives, with one anchor
+        24″ ahead — then double-click the field to add anchors, exactly as in the Trajectory Generator.
       </div>
-      <button class="act create" onclick={onCreate}>+ Create spline</button>
+      <button class="act create" onclick={() => createSplineFor(selIdx)}>+ Create spline</button>
     </section>
   {:else}
     <section class="panel group">
       <div class="gtitle">Path <span class="gsub">cubic bezier spline</span></div>
-      <div class="note">Finish naming the path argument (or declare it above this call) to edit a spline here.</div>
+      <div class="note">Name the path in <span class="mono2">createTrajectory(path)</span> (or declare it above) to edit a spline here.</div>
     </section>
   {/if}
 </div>
@@ -450,5 +368,48 @@
   .mir:hover {
     color: #06b6d4;
     background: var(--bg-raised);
+  }
+
+  /* snap toolbar — PursuitParams.svelte's */
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .snap {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .snlbl {
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--text-ghost);
+    margin-right: 2px;
+  }
+  .sn {
+    padding: 4px 7px;
+    border: none;
+    border-radius: var(--radius-small);
+    background: var(--bg-surface);
+    box-shadow: var(--ring);
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 9px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: color 0.12s ease, background 0.12s ease;
+  }
+  .sn:hover {
+    color: var(--text-primary);
+  }
+  .sn.on {
+    color: var(--bg-base);
+    background: #fbbf24;
   }
 </style>

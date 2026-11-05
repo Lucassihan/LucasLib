@@ -6,55 +6,47 @@
 #include "pid.h"
 #include "controlThread.h"
 
-//claw presets
-extern double cFlat;
-extern double cTuck;
-extern double cScore;
-extern double cOpen;
-
 //lift presets
-extern double lPrime;
 extern double lLow;
-extern double lDrop;
-extern double lTuck;
-extern double lOpen;
 
-extern double step;
-extern bool overrideClawRollerControl;
+extern double leaveTarget;
+
+extern bool recalibrateSpit;
+
 extern bool finished;
+
+extern double openForce;
+extern double holdForce;
+
+extern double lLow;
+extern double lHigh;
+extern double lPickup;
+extern double lPinLow;
+extern double lPinHigh;
+extern double lCup;
+
+extern double openForce;
+extern double holdForce;
+
 void waitUntilFinished();
 
-enum RobotState {
-    //General purpose
+enum LiftState {
     Idle,
 
-    //Intake
-    Intake,
-    Spit,
-
-    //Claw
-    LeaveChamber,
-    Score,
-    Open,
-    Drop,
-    Tuck
+    DownHigh,
+    DownLow,
+    Out,
+    PinModeLow,
+    PinModeHigh,
+    Pickup,
+    Recalibrate,
+    PickupClose
 };
 
-extern enum RobotState clawTargetState;
-extern enum RobotState clawCurrentState;
-extern bool loadAutoClamp;
+extern enum LiftState liftTargetState;
+extern enum LiftState liftCurrentState;
+//hands the state to liftDispatchTask. wait = true blocks until that action reports finished.
+void liftAction(enum LiftState state, bool wait = false);
 
-//hands the state to clawDispatchTask. wait = true blocks until that action reports finished.
-void clawAction(enum RobotState state, bool wait = false);
-
-double h(double h, bool alliance = false);
-
-void leaveChamber(double height = lPrime);
-void dropClaw();
-void tuckClaw();
-void score();
-void frontIntake();
-void open();
-
-int clawControlTask();
-int clawDispatchTask();
+int liftControlTask();
+int liftDispatchTask();

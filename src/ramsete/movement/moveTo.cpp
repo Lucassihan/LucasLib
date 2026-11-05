@@ -16,7 +16,7 @@
 
 #include <cmath>
 
-void Ramsete::moveTo(double x, double y, LateralExitConditions ec) {
+void Ramsete::moveTo(double x, double y, LateralExitCondition ec) {
     double startTime = Brain.timer(msec);
 
     clearAllValues();

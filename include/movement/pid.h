@@ -36,8 +36,8 @@ class PID {
     double calculateOutput(double inputError);
 
     // output limits
-    double minOutput;
-    double maxOutput;
+    double minOutput = 0.0;
+    double maxOutput = 12.0;
 
     // Set before a movement to bias it; the movement zeroes it on exit. NOT touched by clearAllValues(), so it survives the start-of-run reset.
     double targetOffset;

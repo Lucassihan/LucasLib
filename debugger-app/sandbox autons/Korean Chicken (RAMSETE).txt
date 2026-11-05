@@ -1,0 +1,50 @@
+//!params {"name":"Korean Chicken (RAMSETE)","knobs":{"wheelRpm":450,"wheelDiameter":3.25,"robotWeight":2.75,"driveKp":2,"turnKp":0.5,"swingKp":0.5,"headingKp":1,"lateralMomentum":0.35,"angularMomentum":0.35,"omniWheels":true,"moveToHeadingEffort":0.9,"driveHeadingEffort":0.8,"headingDisableDist":6,"trackwidth":9.5,"ecLatT":5000,"ecLatV":2,"ecLatD":-1,"ecLatWithin":12,"ecTurnT":5000,"ecTurnV":0.35,"ecTurnD":-1,"ecTurnWithin":20,"rsMaxVel":68.8,"rsMaxAccel":526,"rsVelMargin":0.8,"rsKLat":0.02,"rsHeadingDisableDist":0.5},"efforts":{},"field":"override-skills","knobsVersion":7}
+chassis.setPos(0, -48, 0);
+delay(500);
+
+// moveToScore(24, -48)
+backward = true;
+facePoint(24, -48, {.v = -1, .d = 10});
+drivePID.targetOffset = -5;
+moveTo(24, -48, {.v = 1, .d = -1});
+voldrive(-4, -4);
+
+backward = false;
+drivePID.minOutput = 4;
+headingPID.maxOutput = 2;
+driveForward(12, -90, {.d = 1}, {.cosineScaling = false});
+headingPID.maxOutput = 12;
+drivePID.minOutput = 0;
+
+// moveToCup(24, -24, true)
+backward = true;
+ramsete.boomerangTo(24, -24, 6, 12, 24, 6, {}, {.v = 1, .d = -1});
+
+// moveToScore(24, -48)
+facePoint(24, -48, {.v = -1, .d = 10});
+drivePID.targetOffset = -5;
+moveTo(24, -48, {.v = 1, .d = -1});
+voldrive(-4, -4);
+
+backward = false;
+drivePID.minOutput = 4;
+headingPID.maxOutput = 2;
+driveForward(12, 0, {.d = 1}, {.cosineScaling = false});
+headingPID.maxOutput = 12;
+drivePID.minOutput = 0;
+
+// moveToCup(47, -48)
+backward = true;
+facePoint(47, -48, {.v = 0.1, .d = -1});
+drivePID.targetOffset = -7.5;
+moveTo(47, -48, {.v = 1, .d = -1});
+delay(100);
+
+// moveToScore(24, -48)
+facePoint(24, -48, {.v = -1, .d = 10});
+drivePID.targetOffset = -5;
+moveTo(24, -48, {.v = 1, .d = -1});
+voldrive(-4, -4);
+
+backward = false;
+ramsete.boomerangTo(60, -60, 180, 12, 12, 6);

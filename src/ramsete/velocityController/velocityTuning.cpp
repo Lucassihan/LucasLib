@@ -114,8 +114,8 @@ void SweepChannel::runTrial(double volts, double timeout, double minDwell) {
         delay(CYCLE_MS);
     }
 
-    leftdrive.stop(brake);
-    rightdrive.stop(brake);
+    leftDrive.stop(brake);
+    rightDrive.stop(brake);
 
     if (discard) {
         // Nothing recorded and trial is untouched, so the next A press reruns

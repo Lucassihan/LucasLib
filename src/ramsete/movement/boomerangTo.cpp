@@ -12,7 +12,7 @@
 
 void Ramsete::boomerangTo(double x, double y, double heading,
                           double handleLength1, double handleLength2, double padding,
-                          PathSettings pathSettings, LateralExitConditions ec) {
+                          PathSettings pathSettings, LateralExitCondition ec) {
 
     double startHeading = chassis.h + (backward ? 180 : 0);
 
@@ -20,7 +20,7 @@ void Ramsete::boomerangTo(double x, double y, double heading,
                                                       x, y, heading,
                                                       handleLength1, handleLength2, padding);
 
-    Trajectory schedule = createTrajectory(path, pathSettings, backward);
+    Trajectory schedule = createTrajectory(path, backward, pathSettings);
     schedule.straightTail = padding;
 
     debugger::nextMoveType("ramsete.boomerangTo");

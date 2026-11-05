@@ -20,7 +20,7 @@ struct TrajPoint {
 // The accessors forward to the rows so it reads like the vector it mostly is.
 struct Trajectory {
     std::vector<TrajPoint> rows;
-    double finalDistance = 6;   // in — carried from the PathSettings it was baked with
+    double holdDistance  = 3;   // in — carried from the PathSettings it was baked with
 
     // The last stretch is a straight run onto the final row, and the follower drives it the way
     // driveForward would: drivePID on the distance left, headingPID holding the last row's heading.

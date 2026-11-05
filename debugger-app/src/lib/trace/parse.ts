@@ -16,30 +16,14 @@ import type {
 
 type Row = Record<string, string>;
 
-// On-robot dumps prefix every trace line with this marker so the importer can
-// pull the trace out of a noisy console (scrambled brain/controller text, etc.).
-const TRACE_MARKER = '~LLT|';
+// Trim pasted text down to the trace itself: the LAST COMPLETE trace (the last
+// "#LUCASLIB_TRACE" header that precedes a "#END"), so anything before or after
+// it in the paste is dropped. A generated trace (no #END) passes through
+// unchanged.
+export function isolateTrace(text: string): string {
+  let lines: string[] = text.split(/\r?\n/);
 
-// Turn a pasted console capture into a clean trace:
-//   1. If it has marker-prefixed lines (a robot dump), keep ONLY those and strip
-//      the marker — discarding interleaved console noise.
-//   2. If the console accumulated several runs, isolate the LAST COMPLETE trace
-//      (the last "#LUCASLIB_TRACE" header that precedes a "#END"), so stale
-//      earlier dumps don't get mixed in.
-// A clean generated trace (no marker, no #END) passes through unchanged.
-export function stripMarkers(text: string): string {
-  let lines: string[];
-  if (text.includes(TRACE_MARKER)) {
-    lines = [];
-    for (const line of text.split(/\r?\n/)) {
-      const i = line.indexOf(TRACE_MARKER);
-      if (i >= 0) lines.push(line.slice(i + TRACE_MARKER.length));
-    }
-  } else {
-    lines = text.split(/\r?\n/);
-  }
-
-  // last #END (a dump's terminator), then the last header before it
+  // last #END (a trace's terminator), then the last header before it
   let endIdx = -1;
   for (let i = lines.length - 1; i >= 0; i--) {
     if (lines[i].startsWith('#END')) { endIdx = i; break; }
@@ -164,6 +148,7 @@ function parseMovements(rows: Row[]): Movement[] {
     turnDisableLength: num(r, 'turnDisableLength'),
     leftVolts: num(r, 'leftVolts'),
     rightVolts: num(r, 'rightVolts'),
+    targetOffset: num(r, 'targetOffset'),
     heading: num(r, 'heading'),
     cosineScaling: bool(r, 'cosineScaling'),
     turnPriority: num(r, 'turnPriority'),
@@ -341,7 +326,7 @@ function fillReferenceVelocity(ticks: Tick[], schedules: Record<number, Schedule
 }
 
 export function parseTrace(text: string): Trace {
-  const { headerLines, sections } = splitSections(stripMarkers(text));
+  const { headerLines, sections } = splitSections(isolateTrace(text));
   const header = parseHeader(headerLines);
   const movements = parseMovements(toRows(sections['MOVEMENTS']));
   const ticks = parseTicks(toRows(sections['TICKS']));
@@ -352,6 +337,14 @@ export function parseTrace(text: string): Trace {
   fillReferenceVelocity(ticks, schedules);
 
   const duration = ticks.length ? ticks[ticks.length - 1].t : 0;
+
+  // voldrive leaves the motors on until the next movement starts. Traces recorded
+  // before the open-loop sampler closed it on its own call tick, at zero length.
+  movements.forEach((m, i) => {
+    if (m.type === 'voldrive' && m.endTime <= m.startTime) {
+      m.endTime = movements[i + 1]?.startTime ?? duration;
+    }
+  });
 
   return { header, movements, ticks, readWalls, notes, schedules, duration };
 }

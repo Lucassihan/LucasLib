@@ -30,15 +30,30 @@ import {
 } from '$lib/sandbox/parse';
 import { simulate, DEFAULT_KNOBS, type SimKnobs, type SimResult, type Pose, type EffortOverrides } from '$lib/sandbox/sim';
 import type { BezierSegment } from '$lib/sandbox/ramsete';
+import {
+  anchorsFromSegments,
+  pathSegments,
+  appendAnchor,
+  nextAnchorPoint,
+  insertAnchor,
+  midpointSegment,
+  deleteAnchor,
+  editAnchor,
+  nudgeAnchor,
+  setSegmentCap,
+  setSegmentStop,
+  mirrorAnchors,
+  reverseAnchors,
+  dir,
+  norm,
+  round,
+  type Anchor,
+  type MirrorAxis
+} from '$lib/trajectory/anchors';
 import { settings, holesToInches } from '$lib/stores/settings.svelte';
 import { normalizeBackdropId, type FieldBackdrop } from '$lib/field/backdrops';
 
 const STORAGE_KEY = 'lucaslib-debugger.sandbox';
-
-// Field convention (ramsete.ts, SandboxField): 0 = +Y, clockwise positive —
-// used below by the selected-anchor widget's DIR field and handle rotation.
-const D2R = Math.PI / 180;
-const R2D = 180 / Math.PI;
 
 // Bezier paths (std::vector<BezierSegment>) live entirely in the route text —
 // unlike the retired [TRAJECTORY] marker, there is no side-channel spline data
@@ -54,7 +69,7 @@ const DEFAULT_CODE = `// Sandbox route — real LucasLib calls, paste-ready for 
 
 chassis.setPos(0, -62.5, 0);
 
-driveForward(24, chassis.h, {.settleWithin = 1});
+driveForward(24, {.settleWithin = 1});
 face(90);
 moveTo(48, -24, {.t = 3000});
 
@@ -66,16 +81,21 @@ driveBackward(12);
 
 // ramsete.trajectory follows a baked spline with the RAMSETE law instead of a
 // point-to-point PID — the better tool for a long, curved run where chasing a
-// single target would fight the path's own geometry. This one picks up where
-// the drive above leaves off; the second segment's .a repeats the first
-// segment's .d so the two stay joined (the parser rejects a gap over 0.05").
-// .maxVel caps just its own segment, so splitting a curve is how you slow one
-// stretch of it without touching the rest.
+// single target would fight the path's own geometry. createTrajectory bakes it;
+// its own backward argument, not the global, sets the direction. The second
+// segment's .a repeats the first segment's .d so the two stay joined (the
+// parser rejects a gap over 0.05"). .maxVel caps just its own segment, so
+// splitting a curve is how you slow one stretch of it without touching the rest.
 std::vector<BezierSegment> path = {
   {.a = {32, 16}, .b = {40, 30}, .c = {30, 48}, .d = {12, 54}},
   {.a = {12, 54}, .b = {-4, 60}, .c = {-20, 60}, .d = {-30, 54}, .maxVel = 24}
 };
-ramsete.trajectory(path);
+ramsete.trajectory(createTrajectory(path));
+
+// ramsete.boomerangTo builds one curve from wherever the robot is to a pose and
+// follows it the same way: target, arrival heading, the two handle lengths, and
+// padding — the last inches driven dead straight.
+ramsete.boomerangTo(-48, 24, 180, 18, 18, 6);
 `;
 
 /** A saved auton = one .txt file in the "sandbox autons" folder. */
@@ -299,18 +319,13 @@ export const sandbox = $state<{
   saved: SavedAuton[];
   /** selected statement index (into parse result stmts), or null */
   selected: number | null;
-  /** which segment of the ACTIVE path a control-point click last landed on —
-   *  targets Insert midpoint / Delete anchor when the panel has no other way
-   *  to know which joint the user means. Cleared whenever `selected` changes. */
-  selectedSeg: number | null;
-  /** which ANCHOR of the active path's control-point model is selected — the
-   *  sandbox's BezierSegment[] equivalent of the Trajectory Generator's own
-   *  `pursuit.selected` anchor index (PursuitParams.svelte). Drives the
-   *  selected-anchor widget in SandboxPathPanel. Same lifecycle as
-   *  selectedSeg: cleared whenever `selected` changes — which is also what
-   *  "the path panel closes" means here, since +page.svelte's
-   *  `pathPanelActive` derives straight from `selected`. */
+  /** the selected anchor of the active path — the generator's own `pursuit.selected`. Drives the
+   *  anchor widget, Insert midpoint, ⌫ and the arrow-key nudge. Cleared whenever `selected`
+   *  changes, which is also when the path panel closes. */
   selectedAnchor: number | null;
+  /** set by an edit made from outside the editor: text at or after `at` moved by `delta` chars.
+   *  SandboxCode moves its caret with it, so the caret stays on the statement it was on. */
+  caretShift: { at: number; delta: number } | null;
   /** the ACTIVE tab's file name, or null for untitled (Feature 1) — kept in
    *  sync with tabs[activeTab].name by a reactive effect below rather than
    *  becoming a real getter, so every existing call site that reads
@@ -331,26 +346,38 @@ export const sandbox = $state<{
   field: initial.tabs[initial.activeTab].field,
   saved: [], // populated from the "sandbox autons" folder via refreshSavedAutons()
   selected: null,
-  selectedSeg: null,
   selectedAnchor: null,
+  caretShift: null,
   openAuton: initial.tabs[initial.activeTab].name,
   dirty: false,
   time: 0,
   playing: false
 });
 
-// selectedSeg only means something for the CURRENTLY selected statement — a
-// stale index from a different path is worse than none.
-let lastSelectedStmt: number | null = null;
+// selectedAnchor only means something for the path being edited — a stale index from a different
+// path is worse than none. Keyed by the PATH, not the statement, so moving between a path's
+// declaration and the call that drives it keeps the anchor.
+let lastSelectionKey: string | null = null;
 $effect.root(() => {
   $effect(() => {
-    if (sandbox.selected !== lastSelectedStmt) {
-      lastSelectedStmt = sandbox.selected;
-      sandbox.selectedSeg = null;
+    const idx = sandbox.selected;
+    const key = idx === null ? null : (pathDeclFor(getRoute().parsed, idx)?.name ?? `stmt:${idx}`);
+    if (key !== lastSelectionKey) {
+      lastSelectionKey = key;
       sandbox.selectedAnchor = null;
     }
   });
 });
+
+/** Replace the route text from outside the editor; everything at or after `at` (an offset in the
+ *  OLD text) moves by the length difference, which the code panel applies to its caret. */
+function setCode(next: string, at: number): void {
+  const delta = next.length - sandbox.code.length;
+  sandbox.code = next;
+  if (!delta) return;
+  const prev = sandbox.caretShift;
+  sandbox.caretShift = prev ? { at: Math.min(prev.at, at), delta: prev.delta + delta } : { at, delta };
+}
 
 // Trackwidth is NOT a knob: it tracks the robot-settings width minus 3 in
 // (wheel centers sit inboard of the chassis edge).
@@ -581,11 +608,27 @@ export function segmentAt(time: number) {
 // which are equally push-free for the same reason).
 
 export function editNumber(lit: { start: number; end: number }, value: number, decimals = 1) {
-  sandbox.code = rewriteNumber(sandbox.code, lit, value, decimals);
+  setCode(rewriteNumber(sandbox.code, lit, value, decimals), lit.end);
 }
 
 export function editStructField(init: StructInit, name: string, value: number, decimals = 1) {
-  sandbox.code = setStructField(sandbox.code, init, name, value, decimals);
+  setCode(setStructField(sandbox.code, init, name, value, decimals), init.start);
+}
+
+/**
+ * Set positional argument `index` of a call to a number: rewrite it when it is written, or append
+ * it when it is the next argument after the last written one (a defaulted trailing argument).
+ */
+export function setCallArg(stmt: CallStmt, index: number, value: number, decimals = 1) {
+  const arg = stmt.args[index];
+  if (arg?.kind === 'num') {
+    setCode(rewriteNumber(sandbox.code, arg.lit, value, decimals), arg.lit.end);
+    return;
+  }
+  if (arg || index !== stmt.args.length) return;
+  const close = sandbox.code.lastIndexOf(')', stmt.end - 1);
+  if (close < stmt.start) return;
+  setCode(sandbox.code.slice(0, close) + `${index > 0 ? ', ' : ''}${fmtNum(value, decimals)}` + sandbox.code.slice(close), close);
 }
 
 /** Move one BezierSegment control point; rewrites both literals in one pass. */
@@ -594,20 +637,16 @@ export function editPoint(pt: PointLit, x: number, y: number, decimals = 1) {
   // [start,end) range is still valid for the second rewrite.
   let code = rewriteNumber(sandbox.code, pt.y, y, decimals);
   code = rewriteNumber(code, pt.x, x, decimals);
-  sandbox.code = code;
+  setCode(code, pt.x.start);
 }
 
-// --- path panel: structural edits (add / insert / delete / mirror / reverse) --
-// Point drags rewrite one PointLit literal at a time through editPoint() above.
-// The operations below change the NUMBER of segments (or remap every point at
-// once), so they regenerate the whole declaration body instead — see
-// rewritePath(). Every one of them reads the CURRENT decl fresh via
-// segsFromPathDecl(), so stale ranges from a previous edit never leak in.
+// --- path editing -----------------------------------------------------------------
+// A path lives only in the route text, as a std::vector<BezierSegment>. Every edit reads it as the
+// Trajectory Generator's anchors, runs the generator's own edit from $lib/trajectory/anchors on
+// them, and writes the segments back over the declaration — so a spline is created and shaped in
+// the sandbox exactly the way it is in the generator.
 
-/** Plain-object form of one BezierSegment — what the path panel's structural
- *  ops operate on before rewritePath() serializes them back into route text.
- *  Shape-identical to ramsete.ts's BezierSegment; named separately here
- *  because these are throwaway working copies, not the library's own type. */
+/** Plain-object form of one BezierSegment, as read out of (and written back into) the text. */
 export type SegModel = BezierSegment;
 
 /** BezierSegment's own in-struct scalar defaults — an emitted field is only
@@ -644,462 +683,165 @@ function fmtSeg(seg: SegModel): string {
   return s + '}';
 }
 
-/** Rewrite a path declaration's segment list, preserving the surrounding
- *  text. The single choke point every structural path op (pathAddAnchor,
- *  pathInsertMidpoint, pathInsertAt, pathDeleteAnchor, pathMirror,
- *  pathReverse, and pathExtendTo/pathAddAnchor via pathExtend) writes through
- *  exactly once per call — so pushing undo here, rather than in each of
- *  them, covers all of them in one place (Feature 3). */
-export function rewritePath(decl: PathDeclStmt, segs: SegModel[]): void {
-  pushUndo();
+function declText(name: string, segs: SegModel[]): string {
   const body = segs.map((s) => '  ' + fmtSeg(s)).join(',\n');
-  const text = `std::vector<BezierSegment> ${decl.name} = {\n${body}\n};`;
-  sandbox.code = sandbox.code.slice(0, decl.start) + text + sandbox.code.slice(decl.end);
+  return `std::vector<BezierSegment> ${name} = {\n${body}\n};`;
 }
 
-/** The path declaration the CURRENT selection is editing: either the
- *  pathDecl statement itself, or the std::vector<BezierSegment> an
- *  trajectory call on the selected line references. Mirrors
- *  SandboxField.svelte's own `activePath` derivation. */
-export function activePathDecl(): PathDeclStmt | null {
-  const { parsed } = getRoute();
-  const idx = sandbox.selected;
+/** Replace a path declaration's segment list, keeping the surrounding text. No undo push. */
+function writePath(decl: PathDeclStmt, segs: SegModel[]): void {
+  setCode(sandbox.code.slice(0, decl.start) + declText(decl.name, segs) + sandbox.code.slice(decl.end), decl.end);
+}
+
+/** The path a statement edits: the declaration itself, or the path behind a ramsete.trajectory call
+ *  (through its createTrajectory, or the Trajectory it names) or a Trajectory declaration. */
+export function pathDeclFor(parsed: ParseResult, idx: number | null): PathDeclStmt | null {
   if (idx === null) return null;
   const s = parsed.stmts[idx];
   if (!s) return null;
   if (s.kind === 'pathDecl') return s;
-  if (s.kind === 'call' && s.fn === 'ramsete.trajectory') {
-    const a0 = s.args[0];
-    if (a0?.kind === 'ident') return parsed.paths[a0.name] ?? null;
-  }
+  const name = trajPathName(parsed, s);
+  return name ? (parsed.paths[name] ?? null) : null;
+}
+
+/** The path name a trajectory statement bakes, declared or not. */
+export function trajPathName(parsed: ParseResult, s: ParseResult['stmts'][number]): string | null {
+  if (s.kind === 'trajDecl') return s.expr.path?.name ?? null;
+  if (s.kind !== 'call' || s.fn !== 'ramsete.trajectory') return null;
+  const a0 = s.args[0];
+  if (a0?.kind === 'createTraj') return a0.expr.path?.name ?? null;
+  if (a0?.kind === 'ident') return parsed.trajs[a0.name]?.expr.path?.name ?? null;
   return null;
 }
 
-// --- selected-anchor widget (Feature 1, pre-existing) -------------------------
-// The Trajectory Generator's per-anchor editor (PursuitParams.svelte) ported
-// onto a sandbox path, which has no anchor model of its own — see the module
-// doc up top on mapping anchor i onto BezierSegment. Every helper below
-// re-reads the declaration by NAME (freshPath) rather than threading a decl
-// object through several edits, because editPoint rewrites sandbox.code and
-// shifts every later literal's [start,end) range — the same reason
-// SandboxField's onPathDragMove re-derives `decl` between writes.
-//
-// moveAnchor stays push-free like editPoint/editNumber/editStructField above
-// — it's shared with SandboxField's control-point drag (onPathDragMove),
-// which needs the dragDirty single-push-per-gesture treatment, so
-// SandboxPathPanel.svelte pushes explicitly before calling it for its own
-// (discrete) X/Y tiles instead. setAnchorDir/setAnchorHandle/setAnchorMaxVel
-// are never called from a drag, only from discrete widget controls, so each
-// pushes internally with its own coalesce key — the same shape as pursuit's
-// editAnchor/setSegmentCap.
-
-/** Re-read a path declaration after a text edit — freshPathDecl in
- *  SandboxField does the same thing keyed by caret position; this is keyed
- *  by name because the anchor widget already has the path's name in hand. */
-function freshPath(name: string): PathDeclStmt | undefined {
-  return getRoute().parsed.paths[name];
+/** The path declaration the CURRENT selection is editing. */
+export function activePathDecl(): PathDeclStmt | null {
+  return pathDeclFor(getRoute().parsed, sandbox.selected);
 }
 
-/** Anchor i's own point literal: seg[i].a for every anchor except the last,
- *  which is seg[n-1].d — the two ranges that must move together at a joint. */
-function anchorPointLit(decl: PathDeclStmt, i: number): PointLit | undefined {
-  const segs = decl.segs;
-  if (i < 0 || i > segs.length) return undefined;
-  return i < segs.length ? segs[i].points.a : segs[segs.length - 1]?.points.d;
-}
-/** Anchor i's outgoing handle (seg[i].b) — absent on the final anchor. */
-function anchorOutHandleLit(decl: PathDeclStmt, i: number): PointLit | undefined {
-  return decl.segs[i]?.points.b;
-}
-/** Anchor i's incoming handle (seg[i-1].c) — absent on the first anchor. */
-function anchorInHandleLit(decl: PathDeclStmt, i: number): PointLit | undefined {
-  return decl.segs[i - 1]?.points.c;
-}
-/** Unit tangent through anchor i, from whichever handle exists (they're kept
- *  collinear, so either one gives the same direction). Falls back to +Y only
- *  when both handles have collapsed onto the anchor itself. */
-function anchorDirVector(decl: PathDeclStmt, i: number): { x: number; y: number } {
-  const pt = anchorPointLit(decl, i);
-  const outH = anchorOutHandleLit(decl, i);
-  const inH = anchorInHandleLit(decl, i);
-  if (pt && outH) {
-    const len = Math.hypot(outH.x.value - pt.x.value, outH.y.value - pt.y.value);
-    if (len > 1e-6) return { x: (outH.x.value - pt.x.value) / len, y: (outH.y.value - pt.y.value) / len };
-  }
-  if (pt && inH) {
-    const len = Math.hypot(pt.x.value - inH.x.value, pt.y.value - inH.y.value);
-    if (len > 1e-6) return { x: (pt.x.value - inH.x.value) / len, y: (pt.y.value - inH.y.value) / len };
-  }
-  return { x: 0, y: 1 };
-}
-/** Global anchor index i -> which segment/key holds its own point literal. */
-function anchorSegKey(decl: PathDeclStmt, i: number): { segIndex: number; key: 'a' | 'd' } | null {
-  const n = decl.segs.length;
-  if (i < 0 || i > n) return null;
-  return i < n ? { segIndex: i, key: 'a' } : { segIndex: n - 1, key: 'd' };
-}
-
-export interface AnchorInfo {
-  index: number;
-  x: number;
-  y: number;
-  dir: number; // deg, field convention: 0 = +Y, clockwise positive
-  handleOut: number | null; // outgoing handle length, in — absent on the final anchor
-  handleIn: number | null; // incoming handle length, in — absent on the first anchor
-  isFirst: boolean;
-  isLast: boolean;
-  isJoint: boolean; // an interior anchor — the only kind pathDeleteAnchor can remove
-  maxVel: number; // .maxVel on the segment this anchor STARTS, -1 = profile default
+/** A path declaration as the generator's anchors. */
+export function pathAnchors(decl: PathDeclStmt): Anchor[] {
+  return anchorsFromSegments(segsFromPathDecl(decl));
 }
 
 /**
- * Read-only snapshot of anchor `i` of `decl`, for the widget to render — the
- * BezierSegment equivalent of reading `pursuit.anchors[i]` directly, since a
- * sandbox path keeps no such object and has to derive one from the current
- * parse instead. DIR and the two handle lengths follow the mapping in the
- * module doc exactly. Returns null once `i` no longer names an anchor (a
- * structural edit removed it out from under the selection).
+ * Run one of the generator's edits on path `name` and write the result back. The edit mutates the
+ * anchors it is handed, or returns a replacement array (mirror / reverse). `undoKey` coalesces like
+ * the generator's own pushHistory keys; '' is one discrete step.
  */
-export function anchorInfo(decl: PathDeclStmt, i: number): AnchorInfo | null {
-  const n = decl.segs.length;
-  const pt = anchorPointLit(decl, i);
-  if (!pt) return null;
-  const outH = anchorOutHandleLit(decl, i);
-  const inH = anchorInHandleLit(decl, i);
-  const ax = pt.x.value;
-  const ay = pt.y.value;
-
-  // DIR: atan2(b - a) for any anchor with an outgoing handle, atan2(d - c)
-  // for the final one (no outgoing handle to read there).
-  let dir = 0;
-  if (outH) dir = Math.atan2(outH.x.value - ax, outH.y.value - ay) * R2D;
-  else if (inH) dir = Math.atan2(ax - inH.x.value, ay - inH.y.value) * R2D;
-  if (dir < 0) dir += 360;
-
-  const segIdx = Math.min(i, Math.max(0, n - 1));
-  const seg = decl.segs[segIdx];
-  const maxVel = (seg?.fields.maxVel?.value as number | undefined) ?? -1;
-
-  return {
-    index: i,
-    x: ax,
-    y: ay,
-    dir,
-    handleOut: outH ? Math.hypot(outH.x.value - ax, outH.y.value - ay) : null,
-    handleIn: inH ? Math.hypot(ax - inH.x.value, ay - inH.y.value) : null,
-    isFirst: i === 0,
-    isLast: i === n,
-    isJoint: i > 0 && i < n,
-    maxVel
-  };
-}
-
-/**
- * Move anchor `i` of path `pathName` to (x, y) — the joint-translation logic
- * behind both a field drag and the widget's X/Y tiles, factored out here so
- * there is exactly one implementation of "moving a joint moves both
- * coincident points and slides their own handles with it" (SandboxField's
- * onPathDragMove calls this too, for its own 'a'/'d' drags, instead of
- * duplicating it). At an interior anchor, seg[i-1].d and seg[i].a are the
- * SAME physical point (the parser rejects a gap over 0.05"), so the partner
- * copy moves too, and both adjacent handles translate by the same delta so
- * the curve slides through the joint instead of kinking.
- *
- * Push-free (see the section doc above) — SandboxField's drag and
- * SandboxPathPanel's typed X/Y tiles push their own undo step before calling
- * this, exactly like pursuit's own moveAnchor.
- */
-export function moveAnchor(pathName: string, i: number, x: number, y: number): void {
-  const decl0 = freshPath(pathName);
-  const sk = decl0 && anchorSegKey(decl0, i);
-  const pt0 = sk && decl0!.segs[sk.segIndex].points[sk.key];
-  if (!sk || !pt0) return;
-  const dx = x - pt0.x.value;
-  const dy = y - pt0.y.value;
-  editPoint(pt0, x, y);
-
-  const { segIndex, key } = sk;
-  const partnerIndex = key === 'd' ? segIndex + 1 : segIndex - 1;
-  const partnerKey: 'a' | 'd' = key === 'd' ? 'a' : 'd';
-  const isJoint = partnerIndex >= 0 && partnerIndex < decl0!.segs.length;
-
-  if (isJoint) {
-    const partnerPt = freshPath(pathName)?.segs[partnerIndex]?.points[partnerKey];
-    if (partnerPt) editPoint(partnerPt, x, y);
-  }
-
-  const ownHandle = freshPath(pathName)?.segs[segIndex]?.points[key === 'd' ? 'c' : 'b'];
-  if (ownHandle) editPoint(ownHandle, ownHandle.x.value + dx, ownHandle.y.value + dy);
-
-  if (isJoint) {
-    const partnerHandle = freshPath(pathName)?.segs[partnerIndex]?.points[partnerKey === 'a' ? 'b' : 'c'];
-    if (partnerHandle) editPoint(partnerHandle, partnerHandle.x.value + dx, partnerHandle.y.value + dy);
-  }
-}
-
-/** Rotate both of an anchor's handles to lie along `degrees`, keeping each
- *  one's own length — the collinearity a handle-based spline needs for C1
- *  continuity (bezierUtils.h), the same invariant SandboxField's handle-drag
- *  mirroring keeps one drag at a time. A handle that doesn't exist (the
- *  first/last anchor) is simply left alone. Only ever called from the
- *  widget's Dir tile (a discrete commit-on-blur, not a drag), so it pushes
- *  its own undo step. */
-export function setAnchorDir(pathName: string, i: number, degrees: number): void {
-  pushUndo('anchorDir:' + pathName + ':' + i);
-  const decl0 = freshPath(pathName);
-  if (!decl0) return;
-  const pt = anchorPointLit(decl0, i);
-  if (!pt) return;
-  const ax = pt.x.value;
-  const ay = pt.y.value;
-  const rad = degrees * D2R;
-  const ux = Math.sin(rad);
-  const uy = Math.cos(rad);
-
-  const outH = anchorOutHandleLit(decl0, i);
-  if (outH) {
-    const len = Math.hypot(outH.x.value - ax, outH.y.value - ay);
-    editPoint(outH, ax + ux * len, ay + uy * len);
-  }
-  const decl1 = freshPath(pathName) ?? decl0;
-  const inH = anchorInHandleLit(decl1, i);
-  if (inH) {
-    const len = Math.hypot(ax - inH.x.value, ay - inH.y.value);
-    editPoint(inH, ax - ux * len, ay - uy * len);
-  }
-}
-
-/** Set one handle's length along the anchor's current tangent, with no side
- *  effects on the other handle. */
-function setHandleLenRaw(pathName: string, i: number, side: 'in' | 'out', length: number): void {
-  const decl = freshPath(pathName);
+export function editPath(name: string, edit: (anchors: Anchor[]) => Anchor[] | void, undoKey = ''): void {
+  const decl = getRoute().parsed.paths[name];
   if (!decl) return;
-  const pt = anchorPointLit(decl, i);
-  const h = side === 'out' ? anchorOutHandleLit(decl, i) : anchorInHandleLit(decl, i);
-  if (!pt || !h) return;
-  const u = anchorDirVector(decl, i);
-  const sign = side === 'out' ? 1 : -1;
-  editPoint(h, pt.x.value + sign * u.x * length, pt.y.value + sign * u.y * length);
+  const anchors = pathAnchors(decl);
+  if (anchors.length < 2) return;
+  const result = edit(anchors) ?? anchors;
+  pushUndo(undoKey);
+  writePath(decl, pathSegments(result));
 }
 
-/** Handle in/out sliders. 3" floor matches pursuit.svelte.ts's editAnchor —
- *  short enough to read as an intentional sharp corner, long enough to stay
- *  a real tangent. Only ever slider-driven from the widget (never a field
- *  drag), so it pushes its own undo step with a coalesce key — a continuous
- *  slider drag collapses into one step the same way pursuit's editAnchor
- *  does. */
-export function setAnchorHandle(pathName: string, i: number, side: 'in' | 'out', length: number): void {
-  pushUndo('anchorHandle:' + pathName + ':' + i + ':' + side);
-  setHandleLenRaw(pathName, i, side, Math.max(3, length));
+// A drag edits the anchors as they were when it began, never the text it wrote last frame: the
+// text holds control points rounded to 0.1", and re-deriving every handle's direction from them
+// each frame would let the handles creep for as long as the drag lasts.
+let dragBase: { name: string; anchors: Anchor[] } | null = null;
+
+/** Start a field drag on path `name`: one undo step for the whole gesture. */
+export function beginPathDrag(name: string): void {
+  const decl = getRoute().parsed.paths[name];
+  dragBase = decl ? { name, anchors: pathAnchors(decl) } : null;
+  if (dragBase) pushUndo();
 }
 
-/**
- * Limit speed here — writes the real `.maxVel` field on the segment this
- * anchor STARTS (seg[i], or seg[n-1] for the final anchor): there is no
- * per-anchor speed in the library, only createTrajectory's per-segment ceiling
- * (speedCeiling, ramsete.ts). `value === null` clears it back to -1, the
- * same "profile default" sentinel every other -1 field on BezierSegment
- * uses (spec.ts's BEZIER_SEG) — parse.ts has no field-removal helper, so
- * this writes the sentinel explicitly rather than deleting the field; the
- * two read identically everywhere else this file already does the same.
- */
-export function setAnchorMaxVel(pathName: string, i: number, value: number | null): void {
-  pushUndo('anchorMaxVel:' + pathName + ':' + i);
-  const decl = freshPath(pathName);
+/** One frame of a field drag — the edit runs on a fresh copy of the drag's starting anchors. */
+export function dragPath(name: string, edit: (anchors: Anchor[]) => void): void {
+  if (!dragBase || dragBase.name !== name) return;
+  const decl = getRoute().parsed.paths[name];
   if (!decl) return;
-  const segIdx = Math.min(i, decl.segs.length - 1);
-  const seg = decl.segs[segIdx];
-  if (!seg) return;
-  editStructField(seg, 'maxVel', value === null ? -1 : Math.max(0, value), 1);
+  const anchors = dragBase.anchors.map((a) => ({ ...a }));
+  edit(anchors);
+  writePath(decl, pathSegments(anchors));
 }
 
-/** The direction the path is travelling as it leaves its last segment. Falls
- *  back to the chord when the handle has collapsed onto the endpoint, and to
- *  +Y when even that is degenerate, so an extension always has a direction. */
-function exitTangent(last: SegModel): { x: number; y: number } {
-  let ux = last.d.x - last.c.x;
-  let uy = last.d.y - last.c.y;
-  let len = Math.hypot(ux, uy);
-  if (len < 1e-6) {
-    ux = last.d.x - last.a.x;
-    uy = last.d.y - last.a.y;
-    len = Math.hypot(ux, uy);
-  }
-  if (len < 1e-6) return { x: 0, y: 1 };
-  return { x: ux / len, y: uy / len };
+export function endPathDrag(): void {
+  dragBase = null;
 }
 
-/** Append a segment ending at `to`, leaving along the current exit tangent and
- *  arriving along the chord. Handles are a third of the reach, which keeps the
- *  curve's shape independent of how far away the new point is. */
-function pathExtend(decl: PathDeclStmt, to: { x: number; y: number }): void {
-  const segs = segsFromPathDecl(decl);
-  const last = segs[segs.length - 1];
-  if (!last) return;
-  const u = exitTangent(last);
-  const reach = Math.hypot(to.x - last.d.x, to.y - last.d.y);
-  if (reach < 1e-6) return;
-  const handle = reach / 3;
-  const vx = (to.x - last.d.x) / reach;
-  const vy = (to.y - last.d.y) / reach;
-  segs.push({
-    a: { ...last.d },
-    b: { x: last.d.x + u.x * handle, y: last.d.y + u.y * handle },
-    c: { x: to.x - vx * handle, y: to.y - vy * handle },
-    d: { x: to.x, y: to.y }
+export function pathAppendAnchor(name: string, x: number, y: number): void {
+  let idx: number | null = null;
+  editPath(name, (a) => {
+    idx = appendAnchor(a, x, y);
   });
-  rewritePath(decl, segs);
-  sandbox.selectedSeg = segs.length - 1;
+  sandbox.selectedAnchor = idx;
 }
 
-/** Add anchor — continue the last segment's exit tangent ~24 in out. The new
- *  `.a` is the previous `.d` exactly, so the path stays continuous. */
-export function pathAddAnchor(decl: PathDeclStmt): void {
-  const segs = segsFromPathDecl(decl);
-  const last = segs[segs.length - 1];
-  if (!last) return;
-  const REACH = 24;
-  const u = exitTangent(last);
-  pathExtend(decl, { x: last.d.x + u.x * REACH, y: last.d.y + u.y * REACH });
-}
-
-/** Extend the path to a point picked on the field (double-click on open field,
- *  away from the curve — double-clicking ON the curve inserts an anchor instead). */
-export function pathExtendTo(decl: PathDeclStmt, x: number, y: number): void {
-  pathExtend(decl, { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 });
-}
-
-/** De Casteljau split of a control-point segment at parameter t — simpler
- *  than the anchor model's splitAnchor (spline.ts) because a control point
- *  carries no heading to recover; the split is exactly three lerps down to
- *  the midpoint, twice. `stopEnd` (a property of where the ORIGINAL segment
- *  ended) carries to the right half only; `reversed`/`maxVel`/`maxAccel`
- *  describe the whole original curve, so both halves keep them. */
-function splitSegment(seg: SegModel, t: number): [SegModel, SegModel] {
-  const lerp = (p: { x: number; y: number }, q: { x: number; y: number }) => ({
-    x: p.x + (q.x - p.x) * t,
-    y: p.y + (q.y - p.y) * t
+export function pathAddAnchor(name: string): void {
+  let idx: number | null = null;
+  editPath(name, (a) => {
+    const p = nextAnchorPoint(a);
+    idx = appendAnchor(a, p.x, p.y);
   });
-  const ab = lerp(seg.a, seg.b);
-  const bc = lerp(seg.b, seg.c);
-  const cd = lerp(seg.c, seg.d);
-  const abc = lerp(ab, bc);
-  const bcd = lerp(bc, cd);
-  const m = lerp(abc, bcd);
-  const left: SegModel = { a: seg.a, b: ab, c: abc, d: m, reversed: seg.reversed, maxVel: seg.maxVel, maxAccel: seg.maxAccel };
-  const right: SegModel = { a: m, b: bcd, c: cd, d: seg.d, reversed: seg.reversed, stopEnd: seg.stopEnd, maxVel: seg.maxVel, maxAccel: seg.maxAccel };
-  return [left, right];
+  sandbox.selectedAnchor = idx;
 }
 
-/** Insert midpoint — split the selected segment (sandbox.selectedSeg), or the
- *  last one if none is selected, at t = 0.5. */
-export function pathInsertMidpoint(decl: PathDeclStmt): void {
-  const segs = segsFromPathDecl(decl);
-  if (!segs.length) return;
-  let i = sandbox.selectedSeg;
-  if (i === null || i < 0 || i >= segs.length) i = segs.length - 1;
-  const [left, right] = splitSegment(segs[i], 0.5);
-  segs.splice(i, 1, left, right);
-  rewritePath(decl, segs);
-  sandbox.selectedSeg = i;
+export function pathInsertAnchor(name: string, seg: number, t: number): void {
+  let idx: number | null = null;
+  editPath(name, (a) => {
+    if (seg < 0 || seg >= a.length - 1) return;
+    idx = insertAnchor(a, seg, t);
+  });
+  sandbox.selectedAnchor = idx;
 }
 
-/** Insert an anchor at the nearest point on the curve — the field's
- *  double-click handler resolves (segIndex, t) by dense-sampling, then hands
- *  both straight to the same split used by the Insert midpoint button. Not
- *  named in the Feature 3 brief's own list, but it writes through
- *  rewritePath() just like the rest of the structural ops, so it gets the
- *  same undo coverage for free. */
-export function pathInsertAt(decl: PathDeclStmt, segIndex: number, t: number): void {
-  const segs = segsFromPathDecl(decl);
-  if (segIndex < 0 || segIndex >= segs.length) return;
-  const [left, right] = splitSegment(segs[segIndex], Math.max(0.02, Math.min(0.98, t)));
-  segs.splice(segIndex, 1, left, right);
-  rewritePath(decl, segs);
-  sandbox.selectedSeg = segIndex;
+export function pathInsertMidpoint(name: string): void {
+  let idx: number | null = null;
+  editPath(name, (a) => {
+    idx = insertAnchor(a, midpointSegment(a, sandbox.selectedAnchor), 0.5);
+  });
+  sandbox.selectedAnchor = idx;
 }
 
-/** Delete anchor — remove a joint by merging the two segments that share it
- *  (segs.selectedSeg and its neighbour, or the last two if none is selected
- *  / the selection is the final segment), reusing the outer handles of the
- *  merged pair. Refuses when only one segment is left — there is no joint
- *  left to remove. */
-export function pathDeleteAnchor(decl: PathDeclStmt): void {
-  const segs = segsFromPathDecl(decl);
-  if (segs.length <= 1) return;
-  let i = sandbox.selectedSeg;
-  if (i === null || i < 0 || i >= segs.length - 1) i = segs.length - 2;
-  const merged: SegModel = {
-    a: segs[i].a,
-    b: segs[i].b,
-    c: segs[i + 1].c,
-    d: segs[i + 1].d,
-    reversed: segs[i].reversed,
-    stopEnd: segs[i + 1].stopEnd,
-    maxVel: segs[i].maxVel,
-    maxAccel: segs[i].maxAccel
-  };
-  segs.splice(i, 2, merged);
-  rewritePath(decl, segs);
-  sandbox.selectedSeg = null;
+export function pathDeleteAnchor(name: string, i: number): void {
+  const decl = getRoute().parsed.paths[name];
+  if (!decl || decl.segs.length < 2) return; // keep a valid path
+  editPath(name, (a) => {
+    deleteAnchor(a, i);
+  });
+  sandbox.selectedAnchor = null;
 }
 
-export type MirrorAxis = 'horizontal' | 'vertical' | 'diagonal' | 'antidiagonal' | 'rotate180';
-
-/** Mirror / rotate — control points carry no heading, so each is a plain
- *  coordinate map over every point of every segment. VEX fields are
- *  diagonally AND rotationally symmetric, so the diagonal reflections and
- *  the 180° rotation are as legitimate a "same field, other alliance/side"
- *  transform as the horizontal/vertical flips. */
-export function pathMirror(decl: PathDeclStmt, axis: MirrorAxis): void {
-  const map = (p: { x: number; y: number }): { x: number; y: number } => {
-    switch (axis) {
-      case 'horizontal':
-        return { x: -p.x, y: p.y };
-      case 'vertical':
-        return { x: p.x, y: -p.y };
-      case 'diagonal':
-        return { x: p.y, y: p.x };
-      case 'antidiagonal':
-        return { x: -p.y, y: -p.x };
-      case 'rotate180':
-        return { x: -p.x, y: -p.y };
-    }
-  };
-  const segs = segsFromPathDecl(decl).map((s) => ({ ...s, a: map(s.a), b: map(s.b), c: map(s.c), d: map(s.d) }));
-  rewritePath(decl, segs);
+export function pathEditAnchor(name: string, i: number, patch: Partial<Anchor>): void {
+  editPath(name, (a) => editAnchor(a, i, patch), 'edit:' + name + ':' + i);
 }
 
-/** Reverse direction — reverse the segment order and swap `a` with `d` and
- *  `b` with `c` within each. `.reversed` is left alone: that flag means
- *  "drive this piece backward", a separate idea from which end of the path
- *  is the start, so flipping the path's own direction doesn't imply flipping
- *  it too. `.stopEnd`/`.maxVel`/`.maxAccel` stay with their own segment (now
- *  in its new position), rather than migrating to whichever segment ends at
- *  the same physical point. */
-export function pathReverse(decl: PathDeclStmt): void {
-  const segs = segsFromPathDecl(decl)
-    .slice()
-    .reverse()
-    .map((s) => ({
-      a: s.d,
-      b: s.c,
-      c: s.b,
-      d: s.a,
-      reversed: s.reversed,
-      stopEnd: s.stopEnd,
-      maxVel: s.maxVel,
-      maxAccel: s.maxAccel
-    }));
-  rewritePath(decl, segs);
-  sandbox.selectedSeg = null;
+export function pathNudgeAnchor(name: string, i: number, dx: number, dy: number): void {
+  editPath(name, (a) => nudgeAnchor(a, i, dx, dy), 'nudge:' + name + ':' + i);
+}
+
+export function pathSetSegmentCap(name: string, i: number, cap: number | null): void {
+  editPath(name, (a) => {
+    setSegmentCap(a, i, cap);
+  }, 'cap:' + name + ':' + i);
+}
+
+export function pathSetSegmentStop(name: string, i: number, stop: boolean): void {
+  editPath(name, (a) => {
+    setSegmentStop(a, i, stop);
+  }, 'stop:' + name + ':' + i);
+}
+
+export function pathMirror(name: string, axis: MirrorAxis): void {
+  editPath(name, (a) => mirrorAnchors(a, axis));
+}
+
+export function pathReverse(name: string): void {
+  editPath(name, (a) => reverseAnchors(a));
+  sandbox.selectedAnchor = null;
 }
 
 /** The robot's simulated pose right before statement `idx` — the last
  *  movement's end pose, or the nearest preceding chassis.setPos if that came
  *  later than the last movement (a bare re-seed with nothing simulated after
  *  it yet), or the route's start pose if neither exists. */
-function poseBeforeStmt(idx: number): Pose | null {
+export function poseBeforeStmt(idx: number): Pose | null {
   const { parsed, sim } = getRoute();
   let bestSeg: { i: number; pose: Pose } | null = null;
   for (const seg of sim.segments) {
@@ -1122,66 +864,105 @@ function poseBeforeStmt(idx: number): Pose | null {
   return bestSeg?.pose ?? sim.startPose;
 }
 
+/** Whether the global `backward` is true when statement `idx` runs. */
+function globalBackwardAt(idx: number): boolean {
+  const { parsed } = getRoute();
+  let back = false;
+  for (let i = 0; i < idx && i < parsed.stmts.length; i++) {
+    const s = parsed.stmts[i];
+    if (s.kind === 'assign' && s.target === 'backward') back = s.value.value === true;
+  }
+  return back;
+}
+
+/** The first statement that drives path `name`, and the robot's pose and travel direction as it starts. */
+export function pathStartInfo(name: string): { stmtIdx: number; pose: Pose; travel: number } | null {
+  const { parsed } = getRoute();
+  for (let i = 0; i < parsed.stmts.length; i++) {
+    const s = parsed.stmts[i];
+    if (s.kind !== 'call' || s.fn !== 'ramsete.trajectory' || trajPathName(parsed, s) !== name) continue;
+    const pose = poseBeforeStmt(i);
+    if (!pose) return null;
+    const a0 = s.args[0];
+    const expr = a0?.kind === 'createTraj' ? a0.expr : a0?.kind === 'ident' ? parsed.trajs[a0.name]?.expr : undefined;
+    const backward = expr?.backward?.value ?? false;
+    return { stmtIdx: i, pose, travel: pose.h + (backward ? 180 : 0) };
+  }
+  return null;
+}
+
 /**
- * Creating a spline from nothing — the entry point for the whole path-panel
- * feature. `callIdx` is a ramsete.trajectory(...) call whose path argument is
- * an identifier with no matching declaration yet (currently just a parse
- * error). Inserts `std::vector<BezierSegment> <name> = { … };` immediately
- * above the call.
+ * Put the path's first anchor on the robot, leaving along the direction it will travel — the
+ * generator's start pose, which is the robot by construction. A path that starts off the robot is
+ * legal (the law converges onto it), but it is usually a leftover from editing an earlier movement.
+ */
+export function pathStartAtRobot(name: string): void {
+  const info = pathStartInfo(name);
+  if (!info) return;
+  editPath(name, (a) => editAnchor(a, 0, { x: info.pose.x, y: info.pose.y, ang: info.travel }));
+}
+
+/** How far the path's first anchor is from the robot when it starts, inches (null = not driven). */
+export function pathStartGap(name: string, decl: PathDeclStmt): number | null {
+  const info = pathStartInfo(name);
+  const a = decl.segs[0]?.points.a;
+  if (!info || !a) return null;
+  return Math.hypot(a.x.value - info.pose.x, a.y.value - info.pose.y);
+}
+
+/**
+ * "+ Create spline" — the call names a path that isn't declared yet. The new path starts the way
+ * every generator path starts: its first anchor is the robot's pose at this point in the route,
+ * pointing the way it will drive, and the second is appended 24" straight ahead exactly as a
+ * double-click on the field appends one. Double-click the field to keep extending it from there.
  *
- * The seed is ONE quadratic: it starts at the robot's simulated pose at that
- * point in the route and LEAVES ALONG ITS HEADING — a seed that started off
- * the robot's facing would ask RAMSETE to turn in place at t=0 — then runs 24
- * inches out, ending in the direction of the field origin. So the curve bends
- * from wherever the robot happens to be pointing toward the middle of the
- * field, which is where a route is usually headed next.
- *
- * A quadratic (a, P, d) is stored as its exact cubic degree-elevation, since
- * BezierSegment is cubic: b = a + ⅔(P−a), c = d + ⅔(P−d). P sits half a chord
- * along the heading ray, so a robot already facing the origin seeds a dead
- * straight line (P lands on the midpoint) and everything else seeds an arc.
- *
- * Splices sandbox.code directly rather than through rewritePath (there's no
- * existing decl to rewrite yet), so it pushes its own undo step (Feature 3).
+ * A bare `ramsete.trajectory(name)` is wrapped in createTrajectory on the way, with `true` when the
+ * global backward is set at that line — the schedule's direction is createTrajectory's argument.
  */
 export function createSplineFor(callIdx: number): void {
   const { parsed } = getRoute();
-  const call = parsed.stmts[callIdx];
-  if (!call || call.kind !== 'call' || call.fn !== 'ramsete.trajectory') return;
-  const a0 = call.args[0];
-  if (a0?.kind !== 'ident') return;
-  const name = a0.name;
+  const stmt = parsed.stmts[callIdx];
+  if (!stmt) return;
+
+  let name: string | null = null;
+  let declAt = stmt; // the new declaration goes above this statement
+  let wrap: { start: number; end: number; text: string } | null = null;
+  let backward = false;
+
+  if (stmt.kind === 'trajDecl') {
+    name = stmt.expr.path?.name ?? null;
+    backward = stmt.expr.backward?.value ?? false;
+  } else if (stmt.kind === 'call' && stmt.fn === 'ramsete.trajectory') {
+    const a0 = stmt.args[0];
+    if (a0?.kind === 'createTraj') {
+      name = a0.expr.path?.name ?? null;
+      backward = a0.expr.backward?.value ?? false;
+    } else if (a0?.kind === 'ident' && parsed.trajs[a0.name]) {
+      const td = parsed.trajs[a0.name];
+      name = td.expr.path?.name ?? null;
+      backward = td.expr.backward?.value ?? false;
+      declAt = td;
+    } else if (a0?.kind === 'ident') {
+      name = a0.name;
+      backward = globalBackwardAt(callIdx);
+      wrap = { start: a0.start, end: a0.end, text: `createTrajectory(${a0.name}${backward ? ', true' : ''})` };
+    }
+  }
+  if (!name || parsed.paths[name]) return;
 
   const pose = poseBeforeStmt(callIdx) ?? { x: 0, y: 0, h: 0 };
-  const REACH = 24;
-  const h = pose.h * (Math.PI / 180);
-  const hx = Math.sin(h);
-  const hy = Math.cos(h);
-  const a = { x: pose.x, y: pose.y };
+  const travel = norm(pose.h + (backward ? 180 : 0));
+  const anchors: Anchor[] = [{ x: round(pose.x), y: round(pose.y), ang: round(travel), out: 8.4, in: 8.4 }];
+  const ahead = dir(travel);
+  appendAnchor(anchors, pose.x + ahead.x * 24, pose.y + ahead.y * 24);
 
-  // Aim at the origin. Sitting exactly on it leaves no direction to take, so
-  // fall back to running straight out along the heading.
-  const oLen = Math.hypot(a.x, a.y);
-  const ox = oLen > 1e-6 ? -a.x / oLen : hx;
-  const oy = oLen > 1e-6 ? -a.y / oLen : hy;
-  const d = { x: a.x + ox * REACH, y: a.y + oy * REACH };
-
-  // The quadratic's control point: half a chord along the heading ray.
-  const p = { x: a.x + hx * (REACH / 2), y: a.y + hy * (REACH / 2) };
-  const segs: SegModel[] = [
-    {
-      a,
-      b: { x: a.x + ((p.x - a.x) * 2) / 3, y: a.y + ((p.y - a.y) * 2) / 3 },
-      c: { x: d.x + ((p.x - d.x) * 2) / 3, y: d.y + ((p.y - d.y) * 2) / 3 },
-      d
-    }
-  ];
-  const body = segs.map((s) => '  ' + fmtSeg(s)).join(',\n');
-  const decl = `std::vector<BezierSegment> ${name} = {\n${body}\n};\n`;
-  const lineStart = sandbox.code.lastIndexOf('\n', call.start - 1) + 1;
   pushUndo();
-  sandbox.code = sandbox.code.slice(0, lineStart) + decl + sandbox.code.slice(lineStart);
-  // the new decl becomes one whole statement ahead of the call it seeds
+  let code = sandbox.code;
+  if (wrap) code = code.slice(0, wrap.start) + wrap.text + code.slice(wrap.end);
+  const lineStart = code.lastIndexOf('\n', declAt.start - 1) + 1;
+  code = code.slice(0, lineStart) + declText(name, pathSegments(anchors)) + '\n' + code.slice(lineStart);
+  setCode(code, lineStart);
+  // the new decl is one whole statement ahead of everything below it
   sandbox.selected = callIdx + 1;
 }
 
@@ -1226,7 +1007,6 @@ function hydrateActiveTab(): void {
  *  tab's statements — cleared after every tab-changing operation below. */
 function resetTransientUiState(): void {
   sandbox.selected = null;
-  sandbox.selectedSeg = null;
   sandbox.selectedAnchor = null;
   sandbox.time = 0;
   sandbox.playing = false;

@@ -13,13 +13,9 @@ struct PathSettings {
     double maxVel          = -1;    // in/s
     double maxAccel        = -1;    // in/s²   (-1 = ramsete.maxAccel)
     double maxDecel        = -1;    // in/s²   (-1 = maxAccel)
-    double trackwidth      = -1;    // in      (-1 = ramsete.trackwidth)
 
-    // Fraction of maxVel the ceilings may ask for; the rest is headroom for the feedback terms, since a saturated outer wheel is an open loop.
-    double velMargin       = 0.9;
-
-    double startSpeed      = 0;     // in/s in the first row (bake a hot entry)
-    double endSpeed        = 0;     // in/s in the last row  (bake a hot exit)
+    double startVel      = 0;     // in/s in the first row (bake a hot entry)
+    double endVel        = 0;     // in/s in the last row  (bake a hot exit)
 
     // Milliseconds of schedule between rows. Rows land on a clock, not on a distance, so they no
     // longer crowd up wherever the profile is slow — a row costs the same everywhere. The follower
@@ -27,20 +23,22 @@ struct PathSettings {
     // resolves. -1 = fall back to ramsete.sampleRate, the same way the three above do.
     double dt              = -1;    // ms
 
-    // Normalized motor torque curve at the current speed fraction: tau(f) = max(torqueFloor, 1 - torqueSlope·f).
-    double torqueSlope     = 0.8;
-    double torqueFloor     = 0.15;
-
-    // Where the follower stops tracking the schedule and starts parking. The law follows a MOVING
-    // reference, so it has nothing to hold position with once the rows run out; moveTo's law is the
-    // same one with the reference standing still, which is what actually settles the robot. Inside
-    // this many inches of the last row the movement hands over, and the exit conditions take it from
-    // there. 0 = never hand over, which leaves the schedule as the only finish line.
-    // Ignored on a hot exit: a nonzero endSpeed means the robot is meant to still be moving.
-    double finalDistance   = 6;     // in
+    // Where the follower stops tracking the schedule and parks like moveTo's close stage: once the
+    // REFERENCE has this much schedule left, the movement latches the heading it has, and drivePID
+    // drives the tracked inches to the last row while headingPID holds that heading. The law follows
+    // a MOVING reference, so it has nothing to hold position with once the rows run out; the exit
+    // conditions take it from here. Measured on the reference, not the robot, so a route that flies
+    // past its own finish early cannot hand over on the flyby. 0 = never hand over, which leaves the
+    // schedule as the only finish line.
+    // Ignored on a hot exit: a nonzero endVel means the robot is meant to still be moving.
+    double holdDistance    = 3;     // in
 };
 
 // Bakes a spline into a schedule. Direction flips between segments, and any segment marked stopEnd, become forced v = 0 cusps.
 Trajectory createTrajectory(const std::vector<BezierSegment>& path,
-                            PathSettings pathSettings = {},
-                            bool backward = false);
+                            bool backward = false,
+                            PathSettings pathSettings = {});
+
+// A forward route with settings. C++ fills defaults from the right only, so without this
+// overload skipping the direction is impossible and every forward route has to spell `false`.
+Trajectory createTrajectory(const std::vector<BezierSegment>& path, PathSettings pathSettings);

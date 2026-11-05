@@ -215,6 +215,20 @@
     oncaret?.(caret);
   }
 
+  /**
+   * Text before the caret changed from outside the editor (a field drag, a path-panel button):
+   * carry the caret along. Unlike syncExternalChange this never places a DOM selection while the
+   * editor is unfocused — doing so focuses a contenteditable, and the next ⌫ meant for the
+   * selected anchor would delete code instead.
+   */
+  export function moveCaret(caret: number) {
+    sel = { start: caret, end: caret };
+    oncaret?.(caret);
+    if (!el || document.activeElement !== el) return;
+    if (lastHtml === html) setCaret(caret, caret);
+    else pendingCaret = caret;
+  }
+
   function wordBack(v: string, i: number): number {
     let j = i;
     while (j > 0 && /\s/.test(v[j - 1])) j--;

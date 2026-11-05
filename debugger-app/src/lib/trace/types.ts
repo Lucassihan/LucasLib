@@ -62,6 +62,9 @@ export interface Movement {
   turnDisableLength: number; // unused since lyPose was removed; kept so old traces still parse
   leftVolts: number; // voldrive: commanded left-side volts (open loop)
   rightVolts: number; // voldrive: commanded right-side volts (open loop)
+  // drivePID.targetOffset at the movement's start, in. + settles past the target,
+  // − short of it. 0 on turns, boomerangTo, and traces recorded before the column.
+  targetOffset: number;
   heading: number;
   cosineScaling: boolean;
   turnPriority: number;

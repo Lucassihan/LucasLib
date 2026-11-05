@@ -188,7 +188,7 @@ double getBoomLeadY(BoomParams bp, bool backward) {
     return bp.y + leadSign * cos(headingRad) * initialLeadDist;
 }
 
-bool crossed(double x, double y, double crossD) {
+bool crossed(double x, double y, double crossD, double activateDist) {
 
     double dx = x - chassis.x;
     double dy = y - chassis.y;
@@ -198,5 +198,5 @@ bool crossed(double x, double y, double crossD) {
 
     if (backward) along = -along;
 
-    return along <= crossD;
+    return along <= crossD and chassis.distanceTo(x,y) <= activateDist;
 }
