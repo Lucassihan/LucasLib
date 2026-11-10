@@ -4,11 +4,13 @@
 #include "main.h"
 
 double lLow = 5; //6
-double lHigh = lLow + 3;
-double lPickup = 5; //4.5
-double lPinLow = 0; //3
+double lHigh = lLow + 2;
+double lPickup = lLow; //4.5
+double lPinLow = 3; //3
 double lPinHigh = 6;
 double lCup = 2.5;
+double lZiptieHigh = 22;
+double lZiptieLow = 14;
 
 double openForce = 12;
 double holdForce = 3;
@@ -101,6 +103,17 @@ void pinModeHigh() {
     liftTargetState = Idle;
 }
 
+void ziptieMech() {
+    clawMotor.stop(coast);
+
+    lift.move(lZiptieHigh);
+    lift.waitUntil(3);
+    lift.move(lZiptieLow);
+
+    finished = true;
+    liftTargetState = Idle;
+}
+
 void recalibrate() {
     lift.asyncControl = false;
     lift.settled = false;
@@ -155,6 +168,9 @@ int liftDispatchTask() {
                 break;
             case PickupClose:
                 pickupClose();
+                break;
+            case ZiptieMech:
+                ziptieMech();
                 break;
         }
         delay(10);

@@ -40,6 +40,7 @@ enum LiftState {
     PinModeHigh,
     Pickup,
     Recalibrate,
+    ZiptieMech,
     PickupClose
 };
 

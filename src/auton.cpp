@@ -33,7 +33,7 @@ void initializePIDConstants() {
   //DrivePID
   drivePID.maxOutput = 12;
   drivePID.setProfile(normal);
-  drivePID.addStep(99999, 1, 0.1, 65);
+  drivePID.addStep(99999, 1, 0.1, 80);
   drivePID.setIntegralSettings(5, 3);
 
   //HeadingPID
@@ -82,12 +82,9 @@ void scheduleGrab(double x, double y) {
 }
 
 bool finishedMovingDown = false;
-void scheduleScore(double x, double y) {
-  crossX = x;
-  crossY = y;
+void score() {
   finishedMovingDown = false;
-  schedule([]{return crossed(crossX,crossY,8, 13);}, []{
-                                                                                                   delay(150);
+  schedule([]{return true;}, []{
                                                                                                    liftAction(Out);
                                                                                                    liftPID.minOutput = 8;
                                                                                                   //  liftPID.maxOutput = 8;
@@ -126,7 +123,7 @@ void moveToCup(double x, double y, bool face = true) {
   liftAction(Pickup);
   if (face) facePoint(x, y, {.d = 10});
   drivePID.maxOutput = 10;
-  drivePID.targetOffset = -7;
+  drivePID.targetOffset = -7.1;
   scheduleGrab(x,y);
   moveTo(x,y,lGrab);
   while (not doneGrabbing) delay(10);
@@ -142,11 +139,11 @@ void moveToScore(double x, double y, bool face = true) {
 
   if (face) facePoint(x,y,tF);
   drivePID.targetOffset = -6;
-  scheduleScore(x,y);
   drivePID.minOutput = 0;
   moveTo(x,y, lGoal);
+  score();
   drivePID.minOutput = 0;
-  voldrive(8);
+  voldrive(9);
   
   while(not finishedMovingDown) delay(10);
   goalReset(x,y);
@@ -200,32 +197,44 @@ void grabPin() {
   lift.move(9);
   toggleSequence();
 
+  //VERSION 1/////////////////////////////////////////
   headingPID.maxOutput = 8;
   moveToScore(24,-48, false);
-  voldrive(6,6);
-  delay(200);
+  clawMotor.spin(reverse, 12, volt); ////////////////////////////////////
   goalReset(24,-48);
+
+  //VERSION 2/////////////////////////////////////////
+  // liftAction(Idle);
+  // backward = false;
+  // headingPID.maxOutput = 8;
+  // moveTo(24,-48, {lGoal});
+  // voldrive(-6);
+  // lift.move(3);
+  // while (lift.error > 2) delay(10);
+  // intake(-12);
+  // delay(100);
+
   headingPID.maxOutput = 12;
 
   backward = true;
   drivePID.maxOutput = 6;
-  moveTo(13, -53, {.d = 0.5});
+  moveTo(13, -53, {.v = 0.5});
   drivePID.maxOutput = 12;
 
   backward = false;
   liftAction(Idle);
   lift.move(5);
   intake(12);
-  facePoint(24, -60);
-  drivePID.targetOffset = -7.7;
-  moveTo(24,-60, {.v = 0.25});
+  facePoint(24, -63);
+  drivePID.targetOffset = -6.5;
+  moveTo(24,-63, {.v = 0.5, .settleWithin = 2});
 
   swingPID.minOutput = 0;
   swingOnRight(180, {.d = 30});
   swingPID.minOutput = 0;
 
-  drivePID.minOutput = 6;
-  driveForward(6, {.t = 300}, 180);
+  // drivePID.minOutput = 1;
+  driveForward(6, {.t = 400}, 180);
 
 }
 
@@ -235,18 +244,17 @@ void elim() {
   chassis.setPos(0,-48-14,0);
 
   lift.asyncControl = true;
-
-  liftAction(Recalibrate, true);
   
   grabPin();
 
   //SCORE WALL CUP
   liftAction(Out);
-  lift.move(14);
+  lift.move(15);
   backward = true;
   drivePID.minOutput = 3;
-  moveTo(0,-48, {.d = 2});
-  moveToScore(24, -48, false);
+  moveTo(0,-50, {.d = 2});
+  moveToScore(24, -50, false);
+  goalReset(24,-48);
 
   //SCORE FIRST CUP
   headingPID.maxOutput = 7;
@@ -264,11 +272,11 @@ void elim() {
   driveBackward(10, {.v = 0.5}, 180);
   headingPID.maxOutput = 12;
 
-  leaveTarget = 30;
+  leaveTarget = 28;
   moveToCup(48,-48, false);
   delay(500);
   drivePID.maxOutput = 3;
-  moveToScore(24,-48, true);
+  moveToScore(24,-48, false);
 
   debugger::stop();
 }
@@ -280,7 +288,7 @@ void sawp() {
 
   lift.asyncControl = true;
 
-  liftAction(Recalibrate,true);
+  // liftAction(Recalibrate,true);
 
   grabPin();
 
@@ -291,19 +299,27 @@ void sawp() {
   lift.move(16);
   backward = true;
   drivePID.minOutput = 3;
-  moveTo(-3,-48, {.d = 1});
-  drivePID.maxOutput = 4;
-  moveToScore(-24, -48, true);
+  moveTo(-3,-49, {.d = 1});
+  drivePID.maxOutput = 7;
+  moveToScore(-24, -49, true);
+  goalReset(-24,-48);
   drivePID.maxOutput = 12;
 
   //SCORE FIRST CUP
   backward = true;
+  schedule([]{return true;}, []{delay(800), clawMotor.spin(forward, 12, volt);});
   moveTo(8,-48, {.v = 0.5});
 
+  backward = false;
+  // facePoint(24,-24, {.d = 10}); ///////////////////////////////////////////
+  clawMotor.spin(reverse, 12,volt); /////////////////////////////////////
   leaveTarget = 15;
-  moveToCup(24,-24, true);
-  drivePID.maxOutput = 8;
+  moveToCup(24,-24, false);
+  drivePID.maxOutput = 12;
   moveToScore(24,-48, false);
+  voldrive(12);
+  delay(100);
+  goalReset(24, -48);
 
   //SCORE SECOND CUP
   headingPID.maxOutput = 7;
@@ -312,7 +328,7 @@ void sawp() {
 
   leaveTarget = 20;
   moveToCup(48,-48, false);
-  drivePID.maxOutput = 6;
+  drivePID.maxOutput = 7;
   moveToScore(24,-48, false);
   coastD();
 

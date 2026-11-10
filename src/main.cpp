@@ -9,6 +9,7 @@
 #include "debugger/debugger.h"
 #include "pid.h"
 #include "scheduler.h"
+#include "util/trajectoryUtils.h"
 #include "v5_apitypes.h"
 #include "velocityTuning.h"
 #include "liftControl/controlThread.h"
@@ -49,7 +50,6 @@ void stop() {
 
 bool display = true;
 bool showingTemps = false;
-bool cycleMode = true;
 int controllerScreenTask() {
   while (true) {
     if (display) {
@@ -94,7 +94,7 @@ int controllerScreenTask() {
         Controller.Screen.print("Chassis:%.0f", chassisTempAvg);
 
         Controller.Screen.setCursor(2, 10);
-        Controller.Screen.print("Battery:", Brain.Battery.capacity(percent));
+        Controller.Screen.print("Toggle: %.3f", wrapDegrees(toggle.position(degrees)));
 
         Controller.Screen.setCursor(3, 10);
         Controller.Screen.print("Lift: %.3f", lift.currentHeight);
@@ -180,7 +180,8 @@ void autonomous() {
   // koreanChicken();
   // koreanChickenRAMSETE();
   // koreanChickenAlternate();
-  sawp();
+  // sawp();
+  elim();
   // oldSawp();
 
   while (Competition.isAutonomous()) {
@@ -194,9 +195,25 @@ void driver() {
 
   bool justScored = true;
 
+  bool resetTogglePos = false;
+  double neutralTogglePos = 100 + 180;
+
+  if (not didAuton) toggle.setPosition(0, degrees);
+
   while (true) {
     controllerButtonMonitoringFcn();
     arcadeDriveFcn(0.13, 12, 0, 0);
+
+    if (didAuton) {
+      liftCurrentState = Out;
+      clawMotor.spin(reverse, 12,volt);
+      didAuton = false;
+    }
+
+    if (not didAuton and rightArrow.newPress) {
+      liftAction(Idle);
+      lift.move(0);
+    }
 
 ///////////////////////////////////////////////
 //  | |         / _| |       (_)   | |     
@@ -206,7 +223,7 @@ void driver() {
 //  |______\___|_|  \__| |___/_|\__,_|\___|
 ///////////////////////////////////////////////
 
-    bool backingUp = Controller.Axis3.position() < 0;
+    bool backingUp = Controller.Axis3.position() < -5;
     bool pinMode = liftCurrentState == PinModeLow or liftCurrentState == PinModeHigh;
 
     if (l2.doubleTapped or pinMode) {
@@ -221,13 +238,29 @@ void driver() {
 
     if (l1.newPress and r2.pressing) r2.exhausted = true;
 
-    if (liftCurrentState == Out and l1.newPress) clawMotor.spin(reverse, openForce, volt), justScored = false; // JUST SCORED + TRUE;
+    if (liftCurrentState == Out and l1.newPress) clawMotor.spin(reverse, openForce, volt); // JUST SCORED + TRUE;
 
-    if (justScored and backingUp) liftAction(DownHigh);
+    //TOGGLE CONTROL ////////////////////////////////////////////////////////////////////////////////
+    if (not resetTogglePos) {
+      if (l1.pressing) {
+        toggle.spin(forward,12,volt);
+      } else {
+        toggle.stop(hold);
+      }
+    }
+ 
+    if (a.newPress) {
+      resetTogglePos = true;
+      toggle.setPosition(wrapDegrees(toggle.position(degrees)),degrees);
+      toggle.spinToPosition(neutralTogglePos, degrees, false);
+      Controller.rumble(".");
+    }
 
-    if (liftCurrentState != Out) justScored = false;
-
-    toggle.spin(forward, l1.pressing ? 12 : 0, volt);
+    if (resetTogglePos and fabs(toggle.position(degrees) - neutralTogglePos) < 2) {
+      Controller.rumble(".");
+      resetTogglePos = false;
+    }
+    /////////////////////////////////////////////////////////////////////////////////////////////////
 
 ////////////////////////////////////////////////////
 //   _____  _       _     _         _     _      
@@ -261,8 +294,6 @@ void driver() {
 //                             |_|                            |___/ 
 /////////////////////////////////////////////////////////////////////
 
-    if (a.newPress) cycleMode = !cycleMode;
-
     if (b.newPress) {showingTemps = !showingTemps; Controller.rumble(".");}
     if (x.newPress) {logoIndex += 1; Controller.rumble(".");}
     if (logoIndex > 3) {logoIndex = 1;}
@@ -273,6 +304,14 @@ void driver() {
       Controller.rumble(".");
       display = true;
     }
+
+    if (downArrow.newPress) {
+      liftAction(Recalibrate, true);
+    }
+
+    // if (Controller.Axis2.position() > 90 and liftCurrentState == DownHigh or liftCurrentState == DownLow) {
+    //   liftAction(ZiptieMech);
+    // }
 
     delay(1);
   }
