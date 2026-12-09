@@ -1225,7 +1225,7 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
     const duration = trajectoryDuration(traj);
     // The sign BIT: a reversed schedule that ends at rest bakes to -0, and -0 < 0 is false.
     const endsBackward = finish.v < 0 || Object.is(finish.v, -0);
-    const endsAtRest = Math.abs(finish.v) < 0.5;
+    const endsAtRest = finish.v === 0;
 
     const tailStart = trajectoryTailStart(traj, traj.straightTail);
     const holdStart = trajectoryTailStart(traj, traj.holdDistance);
@@ -1508,11 +1508,11 @@ export function simulate(parsed: ParseResult, knobs: SimKnobs, efforts: EffortOv
         const padding = argNum(s.args[5], 0);
         const startHeading = pose.h + (gBack ? 180 : 0);
         const segs = boomerangToPath(pose.x, pose.y, startHeading, tx, ty, heading, h1, h2, padding);
-        const settings = pathSettingsOf(s.args[6]);
+        const settings = pathSettingsOf(s.args[7]);
         const baked = createTrajectory(segs, gBack, settings, rc);
         if (baked.length < 2) continue;
         baked.straightTail = padding;
-        exit = followSchedule(baked, trajEc(s.args[7]), efforts[i] ?? knobs.moveToHeadingEffort, ticks);
+        exit = followSchedule(baked, trajEc(s.args[6]), efforts[i] ?? knobs.moveToHeadingEffort, ticks);
         traj = { rows: baked, pathName: '', profileMaxVel: resolveSpeeds(settings, rc).maxVel };
         rsBoom = { segs, target: { x: tx, y: ty }, heading, handleLength1: h1, handleLength2: h2, padding, startHeading };
         break;

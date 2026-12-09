@@ -181,8 +181,9 @@ void autonomous() {
   // koreanChickenRAMSETE();
   // koreanChickenAlternate();
   // sawp();
-  elim();
+  // elim();
   // oldSawp();
+  cycle();
 
   while (Competition.isAutonomous()) {
     delay(20);
@@ -230,8 +231,10 @@ void driver() {
       liftAction(backingUp ? PinModeHigh : PinModeLow);
     } else if (l2.pressedFirst and l1.pressedSecond) {
       liftAction(Pickup);
-    } else if (l2.newPress or (l2.pressing and liftCurrentState != Out and liftCurrentState != Pickup)) {
+    } else if (l2.newPress and liftCurrentState != Out or (l2.pressing and liftCurrentState != Out and liftCurrentState != Pickup)) {
       liftAction(backingUp ? DownHigh : DownLow);
+    } else if (l2.newPress and liftCurrentState == Out) {
+      liftAction(Pickup);
     } else if (liftCurrentState == DownLow and finished) {
       liftAction(DownHigh);
     }

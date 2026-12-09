@@ -835,7 +835,7 @@
       } else if (s.fn === 'ramsete.boomerangTo' && seg.rsBoom) {
         x = seg.rsBoom.target.x;
         y = seg.rsBoom.target.y;
-        ecArg = s.args[7];
+        ecArg = s.args[6];
       } else {
         continue;
       }

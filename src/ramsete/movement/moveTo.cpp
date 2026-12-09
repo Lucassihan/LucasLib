@@ -16,7 +16,7 @@
 
 #include <cmath>
 
-void Ramsete::moveTo(double x, double y, LateralExitCondition ec) {
+void Ramsete::moveTo(double x, double y, LateralExitCondition ec, bool (*customExitCondition)()) {
     double startTime = Brain.timer(msec);
 
     clearAllValues();
@@ -68,7 +68,7 @@ void Ramsete::moveTo(double x, double y, LateralExitCondition ec) {
         voltageDrive(leftOut, rightOut);
 
         //check exit conditions
-        exitConditionFulfilled = checkLateralExit(ec, startTime);
+        exitConditionFulfilled = checkLateralExit(ec, startTime) or (customExitCondition and customExitCondition());
 
         delay(10);
     }

@@ -333,5 +333,59 @@ void sawp() {
   coastD();
 
   debugger::stop();
-
 }
+
+bool toLoadExit() {
+  return chassis.x > 60-6;
+}
+
+bool toGoalExit() {
+  return chassis.x < 48+6;
+}
+
+ void cycleOnce(double leaveHeight) {
+  goalReset(48,-24);
+  clawMotor.spin(reverse, 12, volt);
+
+  backward = true;
+  ramsete.boomerangTo(60, -48, -90, 24, 12, 1, {}, {}, toLoadExit);
+  backward = false;
+  drivePID.targetOffset = -6;
+  drivePID.maxOutput = 7;
+  liftAction(DownLow);
+  // facePoint(58, -72);/////////////
+  // delay(10000000);/////////////////
+  moveTo(57, -72, {.settleWithin = 16});
+  delay(250);
+  drivePID.maxOutput = 6;
+  driveBackward(4, {.t = 500});
+  liftAction(Idle);
+  lift.move(leaveHeight);
+
+  backward = true;
+  ramsete.boomerangTo(48, -36, 90, 24, 12, 1, {}, {
+    .maxVel = ramsete.maxVel, .maxAccel = ramsete.maxAccel * 0.25, .maxDecel = ramsete.maxAccel * 0.25}, toGoalExit);
+
+  backward = false;
+  drivePID.targetOffset = -6;
+
+  drivePID.minOutput = 3;
+  moveTo(47.5, -24);
+  liftAction(Idle);
+  lift.move(lift.target - 4);
+  clawMotor.spin(reverse, 12, volt);
+
+  drivePID.minOutput = 3;
+  driveForward(12, {.t = 1000}, 0);
+ }
+
+ void cycle() {
+  autonSettings();
+  chassis.setPos(0,0,0);
+  clawMotor.spin(reverse, 12, volt);
+  lift.setPosition(0.5);
+  cycleOnce(15);
+  cycleOnce(15);
+  cycleOnce(15);
+  cycleOnce(15);
+ }

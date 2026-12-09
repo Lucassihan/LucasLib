@@ -309,8 +309,8 @@ export const FUNCTIONS: FnSpec[] = [
       { name: 'handleLength1', kind: 'number', doc: 'start handle along the direction of travel, in — longer leaves wider' },
       { name: 'handleLength2', kind: 'number', doc: 'end handle behind the target along heading, in — longer arrives straighter' },
       { name: 'padding', kind: 'number', def: '0', doc: 'end the curve this far short and drive the rest dead straight, in · 0 = plain curve' },
-      { name: 'pathSettings', kind: 'pathSettings', def: '{}', doc: 'route speed ceilings, hot exit, holdDistance' },
-      ecL
+      ecL,
+      { name: 'pathSettings', kind: 'pathSettings', def: '{}', doc: 'route speed ceilings, hot exit, holdDistance' }
     ]
   }
 ];

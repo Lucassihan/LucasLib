@@ -22,3 +22,5 @@ void oldSawp();
 void exampleAuton();
 
 void elim();
+
+void cycle();

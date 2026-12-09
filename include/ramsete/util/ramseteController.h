@@ -108,7 +108,7 @@ struct Ramsete {
     double moveToTurn(const MoveToError& e, double drivePower);
 
     // Point chase on the lyapunov law — RAMSETE with a stopped reference. Honors the global `backward`, and runs on drivePID/headingPID in VOLTS rather than the velocity layer, which is why its gains sit with the pose movements'.
-    void moveTo(double x, double y, LateralExitCondition ec = {});
+    void moveTo(double x, double y, LateralExitCondition ec = {}, bool (*customExitCondition)() = nullptr);
 
     // ------------------------------------------------------------ trajectory ---
 
@@ -120,7 +120,7 @@ struct Ramsete {
     // the schedule's own holdDistance hands the last inches to a heading hold + drivePID first,
     // which is the only half of this that can settle. Direction is baked in too.
     void trajectory(const Trajectory& trajectory,
-                    LateralExitCondition ec = {});
+                    LateralExitCondition ec = {}, bool (*customExitCondition)() = nullptr);
 
     // ------------------------------------------------------------ boomerangTo ---
 
@@ -133,8 +133,8 @@ struct Ramsete {
     // dead straight: the robot is done turning before it arrives. 0 is the plain single curve.
     void boomerangTo(double x, double y, double heading,
                      double handleLength1, double handleLength2, double padding = 0,
-                     PathSettings pathSettings = {},
-                     LateralExitCondition ec = {});
+                     LateralExitCondition ec = {},
+                     PathSettings pathSettings = {}, bool (*customExitCondition)() = nullptr);
 };
 
 extern Ramsete ramsete;

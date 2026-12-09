@@ -3,7 +3,7 @@
 #include "misc/controllerButtonMonitoring.h"
 #include "main.h"
 
-double lLow = 5; //6
+double lLow = 4.5; //6
 double lHigh = lLow + 2;
 double lPickup = lLow; //4.5
 double lPinLow = 3; //3

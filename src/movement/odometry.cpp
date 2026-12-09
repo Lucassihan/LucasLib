@@ -176,7 +176,7 @@ double Odometry::resolveHeading(double dIMU1, double dIMU2, double dLDeg, double
     return scaled2;
   }
 
-  if (fabs(scaled1 - scaled2) >= 10.0) {
+  if (fabs(scaled1 - scaled2) >= 15.0) {  // > one 10ms IMU step at top turn rate (11.5 deg)
     double dhWheelsDeg = (motorDegsToInches(dLDeg) - motorDegsToInches(dRDeg))
                          / odomConfigs.trackwidth * (180.0 / M_PI);
 

@@ -16,7 +16,7 @@
 
 #include <cmath>
 
-void Ramsete::trajectory(const Trajectory& trajectory, LateralExitCondition ec) {
+void Ramsete::trajectory(const Trajectory& trajectory, LateralExitCondition ec, bool (*customExitCondition)()) {
     if (trajectory.size() < 2) {
         return;
     }
@@ -40,7 +40,7 @@ void Ramsete::trajectory(const Trajectory& trajectory, LateralExitCondition ec) 
     // is false, so the sign bit is the only thing still carrying the direction
     // once the speed is gone. signbit reads it; a comparison throws it away.
     bool endsBackward = std::signbit(finish.v);
-    bool endsAtRest   = fabs(finish.v) < 0.5;
+    bool endsAtRest   = finish.v == 0;
 
     // A movement that delegates here — ramsete.boomerangTo — renames this record with
     // debugger::nextMoveType() rather than passing a trace argument down.
@@ -201,6 +201,9 @@ void Ramsete::trajectory(const Trajectory& trajectory, LateralExitCondition ec) 
             LateralExitCondition armed = nearEnd ? ec : LateralExitCondition{.t = ec.t, .v = -1, .d = -1};
             exitConditionFulfilled = scheduleDone or (not handedOff and checkLateralExit(armed, startTime));
         }
+
+        // Not gated by exitWindow or the handoffs: the caller's condition ends the movement on any tick.
+        exitConditionFulfilled = exitConditionFulfilled or (customExitCondition and customExitCondition());
 
         delay(10);
     }

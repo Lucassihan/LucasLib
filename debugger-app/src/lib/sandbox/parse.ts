@@ -889,8 +889,8 @@ export function parseRoute(src: string): ParseResult {
       }
     }
     if (s.kind === 'call' && s.fn === 'ramsete.boomerangTo') {
-      const a6 = s.args[6];
-      if (a6?.kind === 'ident') checkSettingsRef({ kind: 'ident', name: a6.name, start: a6.start, end: a6.end }, s.line);
+      const a7 = s.args[7];
+      if (a7?.kind === 'ident') checkSettingsRef({ kind: 'ident', name: a7.name, start: a7.start, end: a7.end }, s.line);
     }
   }
 
